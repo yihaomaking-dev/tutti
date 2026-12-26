@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Tutti 并发排队调度池（零第三方依赖，仅用 Python 标准库）。
+
+职责：
+1. 允许一次性提交 100+ 任务，毫秒级入队不超时；后台按道与全局槽位上限滚动放行。
+2. 开工作树（git worktree add）在独立线程池中并行执行，完全不占全局 _dispatch.lock。
+3. 结合系统可用内存水位保护：可用内存偏低时自动缓派，防止高并发把机器拖入严重 Swap。
+4. 支持常驻后台服务（serve）及按需自动排空（drain），重启后磁盘上的 queued 任务自动续排。
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tutti_config
+import tutti_policy as policy
+
+CFG = tutti_config.load()
+BASE = CFG['base']
+HOME = CFG['home']
+WORK = CFG['work']
+TREES = CFG['trees']
+RULES = CFG['rules']
+SHARE = tuple(CFG['share_symlinks'])
+AUTHOR_PREFIX = CFG['author_prefix']
+
+def _config_path():
+    for name in ('concurrency.json', '并发配置.json'):
+        p = RULES / name
+        if p.exists():
+            return p
+    return RULES / 'concurrency.json'
+
+DEFAULT_CONFIG = {
+    'max_code': 8,              # 代码道同时运行上限（含 worktree / Ultra 子任务）
+    'max_docs': 16,             # 文稿道（Gemini）同时运行上限
+    'max_ops': 1,               # 运维道（--full）同时运行上限
+    'max_total': 20,            # 全局同时运行总上限
+    'min_free_mem_mb': 2048,    # 可用内存低于此值时暂缓新出队（至少保底 2 个在跑，防死锁）
+    'min_floor_tasks': 2,       # 内存紧张时仍保证至少放行 N 个任务推进
+    'max_builders': 3,          # 并行执行 git worktree add 的并发数
+    'poll_interval': 1.0,       # 调度轮询间隔（秒）
+}
+
+COMMIT_STEP = '''# 独立工作树：沙箱里提交不了，这里按任务留下的清单点名暂存并提交到任务分支。
+if [[ -s {d}/commit-msg.md && -s {d}/commit-files.txt ]]; then
+  cd {tree}
+  files=("${{(@f)$(grep -v '^[[:space:]]*$' {d}/commit-files.txt)}}")
+  if git add -- $files 2> {d}/commit.err && git commit -q -F {d}/commit-msg.md 2>> {d}/commit.err; then
+    print "提交：$(git rev-parse --short HEAD)（分支 $(git branch --show-current)，$(git diff --name-only HEAD~1 HEAD | wc -l | tr -d ' ') 个文件）" >> {d}/result.md
+  else
+    print "代办提交失败：$(tail -1 {d}/commit.err)" >> {d}/result.md
+  fi
+  left=$(git status --porcelain | wc -l | tr -d ' ')
+  (( left )) && print "工作树里还有 $left 处没提交的改动" >> {d}/result.md
+fi'''
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def stamp():
+    return dt.datetime.now().strftime('%m-%d %H:%M:%S')
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        raw = json.loads(_config_path().read_text(encoding='utf-8'))
+        if isinstance(raw, dict):
+            for k, default in DEFAULT_CONFIG.items():
+                v = raw.get(k)
+                if isinstance(default, float) and isinstance(v, (int, float)) and v > 0:
+                    cfg[k] = float(v)
+                elif isinstance(default, int) and type(v) is int and v >= 0:
+                    cfg[k] = v
+    except (OSError, ValueError):
+        pass
+    # 环境变量临时覆盖（便于压测与单次调优）
+    for key, env_name in (
+        ('max_code', 'TUTTI_MAX_CODE'),
+        ('max_docs', 'TUTTI_MAX_DOCS'),
+        ('max_ops', 'TUTTI_MAX_OPS'),
+        ('max_total', 'TUTTI_MAX_TOTAL'),
+        ('min_free_mem_mb', 'TUTTI_MIN_FREE_MEM_MB'),
+        ('max_builders', 'TUTTI_MAX_BUILDERS'),
+    ):
+        val = os.environ.get(env_name)
+        if val is not None and val.isdigit():
+            cfg[key] = int(val)
+    return cfg
+
+
+def save_config(cfg):
+    p = _config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_json(p, cfg)
+
+
+def available_memory_mb():
+    """读取可用内存（macOS 走 vm_stat，Linux 走 /proc/meminfo）。"""
+    meminfo = Path('/proc/meminfo')
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text().splitlines():
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) // 1024
+        except (OSError, ValueError):
+            pass
+    try:
+        out = subprocess.check_output(['vm_stat'], text=True, timeout=2)
+        m = re.search(r'page size of (\d+) bytes', out)
+        page_size = int(m.group(1)) if m else 16384
+        vals = {}
+        for line in out.splitlines()[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                v = v.strip().rstrip('.')
+                if v.isdigit():
+                    vals[k.strip()] = int(v)
+        pages = (
+            vals.get('Pages free', 0)
+            + vals.get('Pages inactive', 0)
+            + vals.get('Pages speculative', 0)
+            + vals.get('Pages purgeable', 0)
+        )
+        return int(pages * page_size / 1048576)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 999999
+
+
+def live_sessions():
+    try:
+        p = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'],
+                           capture_output=True, text=True, timeout=3)
+        absent = any(t in p.stderr.lower() for t in (
+            'no server running', 'no sessions', 'no such file or directory', 'connection refused'
+        ))
+        if p.returncode and not absent:
+            return set(), False
+        return set(p.stdout.splitlines()), True
+    except (OSError, subprocess.TimeoutExpired):
+        return set(), False
+
+
+def _git(*args, cwd=WORK):
+    return subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
+
+
+def make_worktree(name, start=None, ultra=False, child=False):
+    """在全局派活锁之外并行创建独立工作树与分支；失败抛 ValueError。"""
+    prefix = 'ultra-' if ultra else 'cx-'
+    tree = TREES / (prefix + name)
+    branch = 'codex/' + prefix + name
+    if tree.exists():
+        raise ValueError('工作树目录已存在：' + str(tree))
+    if _git('rev-parse', '--verify', '--quiet', 'refs/heads/' + branch).returncode == 0:
+        raise ValueError('任务分支已存在：' + branch)
+    resolved = _git('rev-parse', '--verify', '--end-of-options', (start or 'HEAD') + '^{commit}')
+    if resolved.returncode:
+        raise ValueError('起点不是有效提交或分支：' + (start or 'HEAD'))
+    base = resolved.stdout.strip()
+    TREES.mkdir(parents=True, exist_ok=True)
+    # 并发 git worktree add 时，git 内部对 .git/worktrees 写引用有短暂竞争，偶发 lock 冲突自动重试
+    last_err = ''
+    for attempt in range(4):
+        r = _git('worktree', 'add', '-b', branch, str(tree), base)
+        if r.returncode == 0:
+            break
+        last_err = r.stderr.strip()
+        if 'Unable to create' in last_err or 'lock' in last_err.lower():
+            time.sleep(0.25 * (attempt + 1))
+            continue
+        raise ValueError('开工作树失败：' + last_err)
+    else:
+        raise ValueError('开工作树失败（锁冲突重试后仍失败）：' + last_err)
+
+    if ultra or child:
+        return tree, branch, base
+
+    # 共享只读软链（加轻锁防并发重复追加 .git/info/exclude）
+    with policy.locked(HOME / '_exclude.lock'):
+        exclude = WORK / '.git/info/exclude'
+        have = set(exclude.read_text().splitlines()) if exclude.exists() else set()
+        add_lines = []
+        for rel in SHARE:
+            src, dst = WORK / rel, tree / rel
+            if src.exists() and not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    dst.symlink_to(src)
+                except FileExistsError:
+                    pass
+            if '/' + rel not in have:
+                add_lines.append('/' + rel)
+                have.add('/' + rel)
+        if add_lines:
+            with exclude.open('a', encoding='utf-8') as f:
+                for line in add_lines:
+                    f.write(line + '\n')
+    return tree, branch, base
+
+
+def write_runner(d, spec, tree):
+    q = shlex.quote
+    cmd = spec['cmd']
+    engine = spec['engine']
+    if spec.get('ultra'):
+        runner = f'''#!/bin/zsh
+export TUTTI_HOME={q(str(HOME))}
+export TUTTI_WORK={q(str(WORK))}
+export TUTTI_TREES={q(str(TREES))}
+export PATH={q(str(BASE))}:$PATH
+exec {shlex.join(cmd)} >> {q(str(d / 'full.log'))} 2>&1
+'''
+    else:
+        author = f'{AUTHOR_PREFIX}&{engine}'
+        commit_block = COMMIT_STEP.format(d=q(str(d)), tree=q(str(tree))) if spec.get('worktree') else ''
+        runner = f'''#!/bin/zsh
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+export GIT_AUTHOR_NAME={q(author)} GIT_COMMITTER_NAME={q(author)}
+export CX_HOME={q(str(HOME))}
+export TUTTI_HOME={q(str(HOME))}
+export TUTTI_WORK={q(str(WORK))}
+export TUTTI_BUS={q(str(policy.BUS))}
+export TUTTI_RULES={q(str(policy.RULES))}
+export PATH={q(str(BASE))}:$PATH
+{shlex.join(cmd)} < {q(str(d / 'prompt.md'))} 2>&1 | tee {q(str(d / 'full.log'))}
+rc=${{pipestatus[1]}}
+{commit_block}
+# 停止操作写入的专用退出码不得被收尾覆盖。
+setopt noclobber
+print $rc > {q(str(d / 'exit'))} 2>/dev/null
+print "$(date '+%m-%d %H:%M:%S')  结束，退出码 $rc" >> {q(str(d / 'progress.log'))}
+{q(sys.executable)} {q(str(BASE / "tutti_policy.py"))} _finish {q(str(d))} >>| {q(str(d / "lifecycle.log"))} 2>&1
+'''
+    (d / 'runner.zsh').write_text(runner, encoding='utf-8')
+
+
+def _fail_queued(d, reason, code=201):
+    try:
+        (d / 'queued').unlink()
+    except OSError:
+        pass
+    try:
+        if not (d / 'exit').exists():
+            policy.atomic(d / 'exit', f'{code}\n')
+        with (d / 'progress.log').open('a', encoding='utf-8') as f:
+            f.write(f'{stamp()}  启动失败（退出码 {code}）：{reason}\n')
+        if not (d / 'result.md').exists():
+            (d / 'result.md').write_text(f'未成：出队启动失败：{reason}\n', encoding='utf-8')
+        policy.finish_task(d)
+    except OSError:
+        pass
+
+
+def launch_queued_task(d):
+    """在独立工作线程中完成开树（如需）与 tmux 启动。返回 True 表示已成功启动。"""
+    qfile = d / 'queued'
+    if not qfile.is_file() or (d / 'exit').is_file():
+        return False
+    try:
+        spec = json.loads(qfile.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        _fail_queued(d, '队列描述文件损坏：' + str(e))
+        return False
+
+    name = spec.get('name') or d.name
+    try:
+        tree = Path(spec['tree'])
+        if spec.get('worktree') and not tree.exists():
+            with (d / 'progress.log').open('a', encoding='utf-8') as f:
+                f.write(f'{stamp()}  0%  已获槽位，正在创建独立工作树…\n')
+            tree, branch, base = make_worktree(
+                name,
+                start=spec.get('base'),
+                ultra=bool(spec.get('ultra')),
+                child=bool(spec.get('parent')),
+            )
+            # 更新 meta.json 里的 base（若先前尚未写入）
+            meta_p = d / 'meta.json'
+            if meta_p.is_file():
+                try:
+                    m = json.loads(meta_p.read_text(encoding='utf-8'))
+                    if isinstance(m, dict):
+                        m['tree'] = str(tree)
+                        m['branch'] = branch
+                        m['base'] = base
+                        policy.write_json(meta_p, m)
+                except (OSError, ValueError):
+                    pass
+
+        # 二次检查是否在开树期间被用户手动取消排队
+        if not qfile.is_file() or (d / 'exit').is_file():
+            # 若刚建了干净工作树但任务已被取消，顺手回收
+            if spec.get('worktree') and tree.exists():
+                _git('worktree', 'remove', str(tree))
+                br = spec.get('branch') or ('codex/' + ('ultra-' if spec.get('ultra') else 'cx-') + name)
+                _git('branch', '-d', br)
+            return False
+
+        write_runner(d, spec, tree)
+        q = shlex.quote
+        env = os.environ.copy()
+        path_parts = [str(BASE), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+        for part in env.get('PATH', '').split(':'):
+            if part and part not in path_parts:
+                path_parts.append(part)
+        env['PATH'] = ':'.join(path_parts)
+
+        r = subprocess.run(
+            ['tmux', 'new-session', '-d', '-s', 'cx-' + name, '-c', str(tree), '/bin/zsh ' + q(str(d / 'runner.zsh'))],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        if r.returncode != 0:
+            _fail_queued(d, 'tmux 启动失败：' + (r.stderr or r.stdout).strip())
+            return False
+
+        try:
+            qfile.unlink()
+        except OSError:
+            pass
+        with (d / 'progress.log').open('a', encoding='utf-8') as f:
+            f.write(f'{stamp()}  0%  已出队开工\n')
+        return True
+    except Exception as e:
+        _fail_queued(d, str(e))
+        return False
+
+
+def scan_state(live):
+    """统计当前在跑与排队中的任务，按入队时间 FIFO 排序。"""
+    running_by_lane = {'code': 0, 'docs': 0, 'ops': 0}
+    running_shared_code = False
+    running_ops = False
+    queued_items = []
+    if not HOME.exists():
+        return running_by_lane, running_shared_code, running_ops, queued_items
+
+    for entry in os.scandir(HOME):
+        if entry.name.startswith('_'):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        d = Path(entry.path)
+        name = entry.name
+        is_live = ('cx-' + name) in live
+        if is_live:
+            m = policy.read_meta_slim(d / 'meta.json')
+            lane = m.get('lane') or ('ops' if m.get('sandbox') == 'full' else 'code')
+            if lane not in running_by_lane:
+                lane = 'code'
+            running_by_lane[lane] += 1
+            if lane == 'ops' or m.get('sandbox') == 'full':
+                running_ops = True
+            elif lane == 'code' and not m.get('worktree'):
+                running_shared_code = True
+            continue
+
+        qfile = d / 'queued'
+        if qfile.is_file() and not (d / 'exit').is_file():
+            try:
+                spec = json.loads(qfile.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                spec = {}
+            enq = float(spec.get('enqueued_at') or qfile.stat().st_mtime)
+            prio = int(spec.get('priority') or 0)
+            lane = spec.get('lane') or ('ops' if spec.get('full') else 'code')
+            queued_items.append({
+                'name': name,
+                'path': d,
+                'lane': lane,
+                'worktree': bool(spec.get('worktree')),
+                'force': bool(spec.get('force')),
+                'enqueued_at': enq,
+                'priority': prio,
+                'spec': spec,
+            })
+
+    # 优先级高者优先，同优先级按先入先出（FIFO）
+    queued_items.sort(key=lambda x: (-x['priority'], x['enqueued_at'], x['name']))
+    return running_by_lane, running_shared_code, running_ops, queued_items
+
+
+def is_paused():
+    return (HOME / '_queue' / 'paused').exists()
+
+
+class QueueDaemon:
+    def __init__(self, drain_only=False):
+        self.drain_only = drain_only
+        self._running = True
+        self._lock = threading.Lock()
+        self._inflight = {}  # name -> lane
+        self._inflight_shared_code = set()
+        self._inflight_ops = set()
+        self._mem_throttled = False
+
+    def _on_done(self, name, fut):
+        with self._lock:
+            self._inflight.pop(name, None)
+            self._inflight_shared_code.discard(name)
+            self._inflight_ops.discard(name)
+
+    def tick(self, pool):
+        cfg = load_config()
+        live, known = live_sessions()
+        if not known:
+            return 0, 0
+        running_by_lane, running_shared_code, running_ops, queued_items = scan_state(live)
+        paused = is_paused()
+
+        with self._lock:
+            inflight_names = set(self._inflight.keys())
+            inflight_lanes = {'code': 0, 'docs': 0, 'ops': 0}
+            for ln in self._inflight.values():
+                inflight_lanes[ln] = inflight_lanes.get(ln, 0) + 1
+            shared_busy = running_shared_code or bool(self._inflight_shared_code)
+            ops_busy = running_ops or bool(self._inflight_ops)
+
+        # 过滤掉已经正在由线程池启动中的任务
+        waiting = [item for item in queued_items if item['name'] not in inflight_names]
+        active_by_lane = {k: running_by_lane[k] + inflight_lanes.get(k, 0) for k in ('code', 'docs', 'ops')}
+        active_total = sum(active_by_lane.values())
+
+        # 更新队列实时快照（供 tutti queue status 与监控读取）
+        avail_mb = available_memory_mb() if waiting else None
+        mem_ok = True
+        if avail_mb is not None and cfg['min_free_mem_mb'] > 0:
+            if avail_mb < cfg['min_free_mem_mb'] and active_total >= cfg['min_floor_tasks']:
+                mem_ok = False
+        self._mem_throttled = not mem_ok
+
+        dispatched = 0
+        if not paused and waiting and mem_ok:
+            lane_limits = {'code': cfg['max_code'], 'docs': cfg['max_docs'], 'ops': cfg['max_ops']}
+            for item in waiting:
+                if active_total >= cfg['max_total']:
+                    break
+                lane = item['lane'] if item['lane'] in lane_limits else 'code'
+                if active_by_lane[lane] >= lane_limits[lane]:
+                    continue
+                # 运维道与主树共享代码道互斥检查
+                if lane == 'ops' and ops_busy and not item['force']:
+                    continue
+                if lane == 'code' and not item['worktree'] and shared_busy and not item['force']:
+                    continue
+                # 限制同时在开工作树的并发构建数
+                if item['worktree'] and len(inflight_names) >= max(1, cfg['max_builders']):
+                    continue
+
+                nm = item['name']
+                with self._lock:
+                    self._inflight[nm] = lane
+                    if lane == 'ops':
+                        self._inflight_ops.add(nm)
+                    if lane == 'code' and not item['worktree']:
+                        self._inflight_shared_code.add(nm)
+                inflight_names.add(nm)
+                active_by_lane[lane] += 1
+                active_total += 1
+                if lane == 'ops':
+                    ops_busy = True
+                if lane == 'code' and not item['worktree']:
+                    shared_busy = True
+                fut = pool.submit(launch_queued_task, item['path'])
+                fut.add_done_callback(lambda f, task_name=nm: self._on_done(task_name, f))
+                dispatched += 1
+
+        self._write_status(cfg, active_by_lane, len(waiting) - dispatched, len(inflight_names), paused, avail_mb, mem_ok)
+        return len(waiting) - dispatched, len(inflight_names)
+
+    def _write_status(self, cfg, active_by_lane, queued_count, launching_count, paused, avail_mb, mem_ok):
+        qdir = HOME / '_queue'
+        qdir.mkdir(parents=True, exist_ok=True)
+        status = {
+            'updated_at': now_iso(),
+            'epoch': int(time.time()),
+            'pid': os.getpid(),
+            'paused': paused,
+            'mem_throttled': not mem_ok,
+            'avail_mem_mb': avail_mb,
+            'active': active_by_lane,
+            'active_total': sum(active_by_lane.values()),
+            'launching': launching_count,
+            'queued': max(0, queued_count),
+            'limits': {k: cfg[k] for k in ('max_code', 'max_docs', 'max_ops', 'max_total', 'min_free_mem_mb', 'max_builders')},
+        }
+        try:
+            policy.atomic(qdir / 'status.json', json.dumps(status, ensure_ascii=False, indent=2) + '\n')
+        except OSError:
+            pass
+
+    def run(self):
+        qdir = HOME / '_queue'
+        qdir.mkdir(parents=True, exist_ok=True)
+        lock_path = qdir / 'queue.lock'
+        with lock_path.open('a+') as lock_file:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not self.drain_only:
+                    print('tutti-queue：已有调度实例在运行', file=sys.stderr)
+                return 0 if self.drain_only else 1
+
+            def _stop(_sig, _frame):
+                self._running = False
+
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, _stop)
+
+            cfg = load_config()
+            if not self.drain_only:
+                print(f'[{now_iso()}] tutti-queue 已启动（code={cfg["max_code"]}, docs={cfg["max_docs"]}, total={cfg["max_total"]}, mem>={cfg["min_free_mem_mb"]}MB）', flush=True)
+
+            idle_ticks = 0
+            with ThreadPoolExecutor(max_workers=max(2, cfg['max_builders'] + 2)) as pool:
+                while self._running:
+                    try:
+                        rem_queued, inflight = self.tick(pool)
+                    except Exception as e:
+                        print(f'[{now_iso()}] 调度轮询异常：{e}', file=sys.stderr, flush=True)
+                        rem_queued, inflight = 1, 0
+                    if self.drain_only:
+                        if rem_queued == 0 and inflight == 0:
+                            idle_ticks += 1
+                            if idle_ticks >= 2:
+                                break
+                        else:
+                            idle_ticks = 0
+                    interval = load_config()['poll_interval']
+                    time.sleep(0.3 if (rem_queued > 0 or inflight > 0) else interval)
+
+            if not self.drain_only:
+                print(f'[{now_iso()}] tutti-queue 已正常退出', flush=True)
+            return 0
+
+
+def ensure_scheduler_running():
+    """若常驻队列服务未运行，拉起一个按需排空的后台 drain 进程，确保任意 TUTTI_HOME 都能自动出队。"""
+    qdir = HOME / '_queue'
+    qdir.mkdir(parents=True, exist_ok=True)
+    lock_path = qdir / 'queue.lock'
+    with lock_path.open('a+') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_UN)
+        except BlockingIOError:
+            return  # 已有调度器持有锁在运行
+    env = os.environ.copy()
+    env['TUTTI_HOME'] = str(HOME)
+    env['CX_HOME'] = str(HOME)
+    env['TUTTI_WORK'] = str(WORK)
+    env['TUTTI_TREES'] = str(TREES)
+    env['TUTTI_RULES'] = str(RULES)
+    log_path = qdir / 'drain.log'
+    with log_path.open('a') as out:
+        subprocess.Popen(
+            [sys.executable, str(BASE / 'tutti-queue'), 'drain'],
+            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+            env=env, start_new_session=True,
+        )
+
+
+def cancel_queued_task(name):
+    name = name.removeprefix('cx-')
+    d = HOME / name
+    qfile = d / 'queued'
+    if not qfile.is_file():
+        return False, f'{name} 不在排队中'
+    try:
+        qfile.unlink()
+    except OSError as e:
+        return False, str(e)
+    if not (d / 'exit').exists():
+        policy.atomic(d / 'exit', '200\n')
+    with (d / 'progress.log').open('a', encoding='utf-8') as f:
+        f.write(f'{stamp()}  已取消排队，退出码 200\n')
+    policy.finish_task(d)
+    return True, f'已取消排队：{name}'
+
+
+def cmd_status():
+    cfg = load_config()
+    live, _ = live_sessions()
+    running_by_lane, _, _, queued_items = scan_state(live)
+    avail_mb = available_memory_mb()
+    qdir = HOME / '_queue'
+    st = {}
+    try:
+        st = json.loads((qdir / 'status.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        pass
+    age = int(time.time()) - int(st.get('epoch') or 0) if st else 999999
+    online = age <= 10
+    paused = is_paused()
+    state_word = '已暂停' if paused else ('在线' if online else '未常驻（入队时自动拉起）')
+    print(f'Tutti 并发排队池：{state_word}（本机可用内存 {avail_mb} MB，水位阈值 {cfg["min_free_mem_mb"]} MB）')
+    print(
+        f'槽位占用：代码道 {running_by_lane["code"]}/{cfg["max_code"]}'
+        f' ｜ 文稿道 {running_by_lane["docs"]}/{cfg["max_docs"]}'
+        f' ｜ 运维道 {running_by_lane["ops"]}/{cfg["max_ops"]}'
+        f' ｜ 总计 {sum(running_by_lane.values())}/{cfg["max_total"]}'
+    )
+    print(f'当前排队：{len(queued_items)} 件' + ('（内存水位偏低，暂缓出队）' if st.get('mem_throttled') else ''))
+    for i, item in enumerate(queued_items[:15], 1):
+        wait_s = max(0, int(time.time() - item['enqueued_at']))
+        print(f'  #{i:02d}  {item["name"]}  [{item["lane"]}{"/tree" if item["worktree"] else ""}]  已等 {wait_s}s')
+    if len(queued_items) > 15:
+        print(f'  … 其余 {len(queued_items) - 15} 件未展开（用 tutti queue list 查看全部）')
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='tutti queue', description='Tutti 并发排队调度池')
+    sub = p.add_subparsers(dest='cmd')
+    sub.add_parser('status', help='查看槽位、排队数与内存水位')
+    sub.add_parser('list', help='列出全部排队中任务')
+    sub.add_parser('serve', help='常驻运行调度服务')
+    sub.add_parser('drain', help='后台运行直到当前队列全部出队后退出')
+    sub.add_parser('pause', help='暂停新任务出队（不影响已在跑任务）')
+    sub.add_parser('resume', help='恢复出队')
+
+    c = sub.add_parser('cancel', help='取消排队中的任务')
+    c.add_argument('name', nargs='?', help='任务名')
+    c.add_argument('--all', action='store_true', help='取消全部排队中的任务')
+
+    cf = sub.add_parser('config', help='查看或修改并发槽位上限（热生效，无需重启）')
+    cf.add_argument('--max-code', type=int)
+    cf.add_argument('--max-docs', type=int)
+    cf.add_argument('--max-ops', type=int)
+    cf.add_argument('--max-total', type=int)
+    cf.add_argument('--min-free-mem-mb', type=int)
+    cf.add_argument('--max-builders', type=int)
+
+    a = p.parse_args(argv)
+    cmd = a.cmd or 'status'
+    if cmd == 'status':
+        return cmd_status()
+    if cmd == 'list':
+        live, _ = live_sessions()
+        _, _, _, queued_items = scan_state(live)
+        if not queued_items:
+            print('当前没有排队中的任务')
+            return 0
+        for i, item in enumerate(queued_items, 1):
+            wait_s = max(0, int(time.time() - item['enqueued_at']))
+            print(f'{i:03d}  {item["name"]}  lane={item["lane"]}  worktree={item["worktree"]}  waited={wait_s}s')
+        return 0
+    if cmd == 'serve':
+        return QueueDaemon(drain_only=False).run()
+    if cmd == 'drain':
+        return QueueDaemon(drain_only=True).run()
+    if cmd == 'pause':
+        qdir = HOME / '_queue'
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / 'paused').write_text(now_iso() + '\n', encoding='utf-8')
+        print('已暂停出队（已在跑任务不受影响；tutti queue resume 恢复）')
+        return 0
+    if cmd == 'resume':
+        try:
+            (HOME / '_queue' / 'paused').unlink()
+        except OSError:
+            pass
+        ensure_scheduler_running()
+        print('已恢复出队')
+        return 0
+    if cmd == 'cancel':
+        if a.all:
+            live, _ = live_sessions()
+            _, _, _, queued_items = scan_state(live)
+            n = 0
+            for item in queued_items:
+                ok, _ = cancel_queued_task(item['name'])
+                if ok:
+                    n += 1
+            print(f'已取消全部排队中的 {n} 件任务')
+            return 0
+        if not a.name:
+            print('用法：tutti queue cancel <任务名> | tutti queue cancel --all', file=sys.stderr)
+            return 1
+        ok, msg = cancel_queued_task(a.name)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if cmd == 'config':
+        cfg = load_config()
+        changed = False
+        for k in ('max_code', 'max_docs', 'max_ops', 'max_total', 'min_free_mem_mb', 'max_builders'):
+            v = getattr(a, k)
+            if v is not None:
+                if v < 0 or (k != 'min_free_mem_mb' and v < 1):
+                    print(f'非法参数：{k}={v}', file=sys.stderr)
+                    return 1
+                cfg[k] = v
+                changed = True
+        if changed:
+            save_config(cfg)
+            print('已保存并发配置（实时生效）：')
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Tutti：多模型并发任务台统一入口（零第三方依赖）。"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+base = Path(__file__).resolve().parent
+sys.path.insert(0, str(base))
+
+
+def _load_mod(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, str(base / filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def print_guide():
+    print('''# Tutti AI Agent Quick Guide
+
+Tutti orchestrates concurrent AI coding/docs agents in isolated Git worktrees + tmux sessions with a built-in concurrency queue and memory watermark.
+
+## Core Commands
+- `tutti status --json`                 Machine-readable queue slots, memory, and tasks snapshot
+- `tutti play <name> <task.md> --worktree [--engine codex|claude] [--title "..."] [--priority N]`
+- `tutti play <name> <task.md> --engine gemini --stage <file> [--stage <file>...]`
+- `tutti wait <name...> [--from <seat>]` Wait until queued/running tasks finish and print results
+- `tutti watch <name>`                  Stream progress for one task
+- `tutti list`                          List tasks & pending unverified ledger count
+- `tutti take <name> --from <seat>`     Claim ownership of a finished task
+- `tutti merge <name> --from <seat>`    Cherry-pick a worktree branch back into main branch
+- `tutti queue [status|list|pause|resume|cancel <name>|--all|config --max-code N ...]`
+- `tutti archive --all [--older-than H]` Archive ended tasks into _archive/
+- `tutti gc [--dry-run] [--worktrees] [--archive-days 30]` Compact metadata, prune merged clean worktrees, trim old archives
+- `tutti report <name> "<pct>% <msg>"`  Report progress from inside a running agent
+
+## Task Contract
+- Task directory: `$TUTTI_HOME/<name>/` (default `~/.tutti/tasks/<name>/`)
+- Requirement file (`task.md`): include `## 验收` (or `## Verification`) and `## 交付` (or `## Delivery`)
+- Agent deliverables: `brief.md` (summary), `result.md` (<=10 lines), plus `commit-msg.md` + `commit-files.txt` for worktree auto-commit
+- Concurrency: submitting 100+ `--worktree` tasks enqueues in milliseconds; `tutti-queue` drains within safe CPU/RAM limits.
+''')
+
+
+def cmd_status(argv):
+    as_json = '--json' in argv
+    import tutti_config
+    cfg = tutti_config.load()
+    tq = _load_mod('tq_status', 'tutti-queue')
+    live, known = tq.live_sessions()
+    running_by_lane, _, _, queued_items = tq.scan_state(live)
+    qcfg = tq.load_config()
+    avail_mb = tq.available_memory_mb()
+    home = cfg['home']
+    tasks_out = []
+    if home.exists():
+        for entry in sorted(os.scandir(home), key=lambda e: e.name):
+            if entry.name.startswith('_') or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            d = Path(entry.path)
+            name = entry.name
+            is_live = ('cx-' + name) in live
+            has_exit = (d / 'exit').is_file()
+            is_queued = (not has_exit) and (not is_live) and (d / 'queued').is_file()
+            if has_exit:
+                rc = (d / 'exit').read_text(errors='replace').strip()
+                st = 'done' if rc == '0' else ('stopped' if rc == '200' else 'failed')
+            elif is_live:
+                rc, st = None, 'running'
+            elif is_queued:
+                rc, st = None, 'queued'
+            else:
+                rc, st = None, 'interrupted'
+            m = tq.policy.read_meta_slim(d / 'meta.json')
+            tasks_out.append({
+                'name': name, 'state': st, 'exit_code': rc,
+                'engine': m.get('engine', ''), 'model': m.get('model', ''),
+                'lane': m.get('lane', ''), 'owner': m.get('owner', ''),
+                'title': m.get('title', ''), 'started': m.get('started', ''),
+            })
+    summary = {
+        'work': str(cfg['work']),
+        'home': str(cfg['home']),
+        'main_branch': cfg['main_branch'],
+        'tmux_known': known,
+        'paused': tq.is_paused(),
+        'avail_mem_mb': avail_mb,
+        'limits': {k: qcfg[k] for k in ('max_code', 'max_docs', 'max_ops', 'max_total', 'min_free_mem_mb', 'max_builders')},
+        'active': running_by_lane,
+        'counts': {
+            'running': sum(1 for t in tasks_out if t['state'] == 'running'),
+            'queued': sum(1 for t in tasks_out if t['state'] == 'queued'),
+            'ended': sum(1 for t in tasks_out if t['state'] in ('done', 'failed', 'stopped')),
+            'total': len(tasks_out),
+        },
+        'tasks': tasks_out,
+    }
+    if as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        tq.cmd_status()
+        c = summary['counts']
+        print(f"任务汇总：运行中 {c['running']} ｜ 排队中 {c['queued']} ｜ 已结束 {c['ended']} ｜ 合计 {c['total']}")
+    return 0
+
+
+args = sys.argv[1:]
+if args and args[0] in ('new', 'reds', 'stats', 'unverified', 'verified'):
+    from tutti_policy import cli
+    sys.exit(cli(args))
+if args and args[0] == 'guide':
+    print_guide()
+    sys.exit(0)
+if args and args[0] == 'status':
+    sys.exit(cmd_status(args[1:]))
+if not args:
+    command, tail = 'cx', []
+elif args[0] in ('play', 'report', 'list', 'watch'):
+    action, tail = args[0], args[1:]
+    command = {'play': 'cx-run', 'report': 'cx-report', 'list': 'see-progress', 'watch': 'see-progress'}[action]
+    if action == 'list' and tail:
+        sys.exit('用法：tutti list')
+    if action == 'watch':
+        if not tail:
+            sys.exit('用法：tutti watch <名字> [选项]')
+        tail = ['-t', 'cx-' + tail[0].removeprefix('cx-')] + tail[1:]
+elif args[0] == 'stop':
+    if len(args) != 2:
+        sys.exit('用法：tutti stop <Ultra 名字>')
+    command, tail = 'tutti-ultra', [args[1], '--stop']
+elif args[0] in ('wait', 'take', 'merge'):
+    command, tail = 'tutti-own', args
+elif args[0] in ('gc', 'archive'):
+    command, tail = 'tutti-gc', args
+elif args[0] == 'queue':
+    command, tail = 'tutti-queue', args[1:] or ['status']
+elif args[0] == 'bridge':
+    command, tail = 'tutti-bridge', args[1:] or ['status']
+elif args[0] in ('help', '-h', '--help'):
+    print('Tutti：多模型并发任务台（独立 Git 工作树 + tmux + 并发排队池）。')
+    print('用法：tutti | tutti play <名字> <需求文件> [选项] | tutti watch <名字> | tutti list | tutti report <名字> "进度"')
+    print('归属：tutti wait [名字…] --from <席位> | tutti take <名字> --from <席位> | tutti merge <名字> --from <席位>')
+    print('队列：tutti queue [status|list|pause|resume|cancel|config] | tutti status [--json] | tutti guide')
+    print('清理：tutti archive --all [--older-than 小时] | tutti gc [--dry-run] [--worktrees] [--all-worktrees] [--archive-days 30]')
+    print('Ultra：tutti play <名字> <需求文件> --ultra [--max-children 16] [--max-rounds 6] [--max-total 60]；停止：tutti stop <名字>')
+    print('文稿道：tutti play <名字> <需求文件> --engine gemini --stage <稿子>（只改任务目录内拷入的稿子，不碰仓库）')
+    print('规矩：tutti new <名字> --kind fix|feature|mock|data|hotfix | tutti reds | tutti stats | tutti unverified | tutti verified')
+    print('跨机桥接：tutti bridge [status|serve]（零网络共享目录文件信箱，按需启用）')
+    sys.exit(0)
+else:
+    sys.exit('未知命令；用 tutti --help 或 tutti guide 查看用法')
+
+if args and args[0] == 'list':
+    from tutti_policy import cli
+    rc = subprocess.run([str(base / command)] + tail).returncode
+    sys.exit(cli(['_count']) or rc)
+
+os.execv(str(base / command), [command] + tail)

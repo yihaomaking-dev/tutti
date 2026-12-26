@@ -1,0 +1,53 @@
+{
+  "reference_roots": [
+    "src",
+    "app",
+    "lib",
+    "backend",
+    "frontend",
+    "scripts",
+    "docs",
+    "tests",
+    "packages",
+    "bin"
+  ],
+  "checks": [
+    {
+      "id": "duplicate",
+      "level": "block",
+      "builtin": "duplicate",
+      "message": "任务名重名"
+    },
+    {
+      "id": "template",
+      "level": "block",
+      "builtin": "template",
+      "message": "需求骨架仍有未填写的占位句"
+    },
+    {
+      "id": "acceptance",
+      "level": "block",
+      "missing": "(?m)^##\\s*(验收|Acceptance|Verification)",
+      "message": "缺少「验收」段落"
+    },
+    {
+      "id": "delivery",
+      "level": "block",
+      "missing": "(?m)^##\\s*(交付|提交与交付|Delivery|Output)",
+      "message": "缺少「交付」段落"
+    },
+    {
+      "id": "references",
+      "level": "block",
+      "builtin": "references",
+      "message": "引用的仓库文件校验失败"
+    },
+    {
+      "id": "ops-rollback",
+      "level": "block",
+      "lane": "ops",
+      "missing": "回退|rollback|revert",
+      "message": "运维道需求必须写明回退办法"
+    }
+  ]
+}

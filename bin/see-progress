@@ -1,0 +1,103 @@
+#!/usr/bin/env zsh
+# see-progress: 查看后台 Tutti 任务进度。
+#   see-progress                 列出所有派出去的任务和各自最后一句
+#   see-progress -t cx-<名字>    实时跟踪单件任务并打印结论
+#   see-progress -t cx-<名字> -l 看完整输出
+#   see-progress -t cx-<名字> -a 只读进入 tmux 现场（Ctrl-b d 退出）
+#   see-progress -t cx-<名字> -p 纯文本输出（适合管道或日志）
+B=${TUTTI_HOME:-${CX_HOME:-${TUTTI_BUS:-$HOME/.tutti}/tasks}}; T=""; M=p; PLAIN=0
+while (( $# )); do case $1 in -t) T=${2#cx-}; shift 2;; -l) M=l; shift;; -a) M=a; shift;; -p) PLAIN=1; shift;; *) T=${1#cx-}; shift;; esac; done
+[[ -t 1 ]] || PLAIN=1
+if [[ -z $T ]]; then
+  for d in $B/*(N/om); do n=${d:t}; [[ $n == _* ]] && continue
+    if tmux has-session -t cx-$n 2>/dev/null; then st="在跑"; elif [[ -f $d/exit ]]; then st="结束($(cat $d/exit))"; elif [[ -f $d/queued ]]; then st="排队中"; else st="没跑完"; fi
+    who=$(sed -n 's/.*"owner": *"\([^"]*\)".*/\1/p' $d/meta.json 2>/dev/null); tk=""; [[ -f $d/taken ]] && tk=" 已接手"
+    print "cx-$n  [$st]  ${who:+〔$who 派$tk〕 }$(tail -1 $d/progress.log 2>/dev/null)"
+  done; exit 0
+fi
+[[ $T =~ '^[a-z0-9][a-z0-9-]*$' ]] || { print "名字不合法"; exit 1; }
+D=$B/$T; [[ -d $D ]] || { print "没有这一件:cx-$T"; exit 1; }
+case $M in
+  a) tmux attach -r -t cx-$T; exit $?;;
+  l) tail -n 200 -f $D/full.log; exit $?;;
+esac
+running() { [[ ! -f $D/exit ]]; }
+
+if (( PLAIN )); then
+  print "── cx-$T ──  需求:$D/task.md"
+  tail -n +1 -f $D/progress.log & TP=$!
+  trap "kill $TP 2>/dev/null; exit 0" INT TERM
+  while running; do sleep 1; done
+  sleep 1; kill $TP 2>/dev/null
+  print "── 结论 ──"; [[ -f $D/result.md ]] && cat $D/result.md || print "(它没有写结论,看完整输出:see-progress -t cx-$T -l)"
+  exit 0
+fi
+
+# ── 带动效的看法(开发工具的样子:冷色、等宽、扫描光) ──────────────
+zmodload zsh/datetime zsh/stat 2>/dev/null
+R=$'\e[0m'; DIM=$'\e[2m'; BOLD=$'\e[1m'; GRY=$'\e[38;5;238m'; MUT=$'\e[38;5;245m'; GRN=$'\e[38;5;114m'; RED=$'\e[38;5;203m'
+PAL=($'\e[38;5;33m' $'\e[38;5;39m' $'\e[38;5;75m' $'\e[38;5;111m' $'\e[38;5;141m' $'\e[38;5;177m')   # 蓝 → 紫
+HI=$'\e[38;5;231m'                     # 扫描光的亮点
+W=30                                   # 进度条宽度(格)
+SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+WAVE=(▁ ▂ ▃ ▄ ▅ ▆ ▇ ▆ ▅ ▄ ▃ ▂)
+STAGE=("读现场" "定方案" "改代码" "跑检查" "核结果" "同步" "写结论")   # 跟着百分比走
+START=$(zstat +mtime $D/task.md 2>/dev/null || print $EPOCHSECONDS)
+shown=0; pct=0; f=0
+printf '\e[?25l'
+cleanup() { printf '\r\e[K\e[?25h'; }
+trap 'cleanup; exit 0' INT TERM
+print "${BOLD}▍cx-$T${R}  ${DIM}$D/task.md${R}"
+
+pcol() { local i=$(( $1 * ${#PAL} / 101 + 1 )); print -n -- $PAL[i]; }
+fmt_line() {   # 进度文件里的一行:时间灰,百分比按高低从蓝走到紫
+  local ts=${1[1,14]} rest=${1[17,-1]}
+  if [[ $rest =~ '^([0-9]+)%[[:space:]]*(.*)$' ]]; then
+    printf '%s%s%s  %s%3d%%%s  %s\n' $GRY $ts $R "$(pcol $match[1])" $match[1] $R "$match[2]"
+  else printf '%s%s%s  %s%s%s\n' $GRY $ts $R $MUT "$rest" $R; fi
+}
+draw() {       # 转圈 + 进度条(一道光在已完成的那段上来回扫) + 百分比 + 用时 + 阶段 + 波形 + 光标
+  local fill=$(( pct * W / 100 )) i bar="" el=$(( EPOCHSECONDS - START )) scan wv="" k
+  (( fill < 1 )) && fill=1
+  scan=$(( f % (fill + 6) + 1 ))
+  for (( i = 1; i <= W; i++ )); do
+    if (( i <= fill )); then
+      if (( i == scan )); then bar+="${HI}█"
+      elif (( i == scan - 1 || i == scan + 1 )); then bar+="${PAL[6]}█"
+      else bar+="${PAL[$(( (i - 1) * ${#PAL} / W + 1 ))]}█"; fi
+    else bar+="${GRY}░"; fi
+  done
+  for (( k = 0; k < 6; k++ )); do wv+=${WAVE[$(( (f + k * 2) % 12 + 1 ))]}; done
+  local st=${STAGE[$(( pct * ${#STAGE} / 101 + 1 ))]} cur=" "
+  (( f / 4 % 2 )) && cur="▍"
+  printf '\r\e[K%s%s%s %s%s %s%s%3d%%%s  %s%02d:%02d%s  %s%s%s %s› %s%s%s%s' \
+    $PAL[3] ${SPIN[$(( f % 10 + 1 ))]} $R "$bar" $R $BOLD "$(pcol $pct)" $pct $R $MUT $(( el / 60 )) $(( el % 60 )) $R $PAL[5] "$wv" $R $MUT "$st" $R $HI "$cur$R"
+}
+pump() {       # 把还没打出来的进度行打出来,顺手更新百分比
+  local n lines l
+  lines=("${(@f)$(<$D/progress.log)}"); n=${#lines}
+  (( n > shown )) || return
+  printf '\r\e[K'
+  for (( ; shown < n; )); do shown=$(( shown + 1 )); l=$lines[shown]
+    [[ -n $l ]] || continue; fmt_line "$l"
+    [[ ${l[17,-1]} =~ '^([0-9]+)%' ]] && pct=$match[1]
+  done
+}
+while running; do pump; draw; f=$(( f + 1 )); sleep 0.1; done
+sleep 1; pump
+rc=$(cat $D/exit 2>/dev/null)
+if [[ $rc == 0 ]]; then
+  for (( i = 1; i <= W + 4; i += 2 )); do     # 收尾:一道光从左扫到右,扫过的地方变绿
+    bar=""; for (( k = 1; k <= W; k++ )); do
+      if (( k < i - 1 )); then bar+="${GRN}█"; elif (( k <= i )); then bar+="${HI}█"; else bar+="${PAL[$(( (k - 1) * ${#PAL} / W + 1 ))]}█"; fi
+    done
+    printf '\r\e[K%s✔%s %s%s %s100%%%s' $GRN $R "$bar" $R $BOLD $R; sleep 0.04
+  done
+  bar=""; for (( k = 1; k <= W; k++ )); do bar+="${GRN}█"; done
+  el=$(( $(zstat +mtime $D/exit) - START ))
+  printf '\r\e[K%s✔%s %s%s %s%s100%%%s  %s%02d:%02d%s  %s完成%s\n' $GRN $R "$bar" $R $BOLD $GRN $R $MUT $(( el / 60 )) $(( el % 60 )) $R $GRN $R
+else
+  printf '\r\e[K%s✘ 没做完  退出码 %s%s\n' $RED "${rc:-?}" $R
+fi
+printf '\e[?25h'
+print "${BOLD}▍结论${R}"; [[ -f $D/result.md ]] && cat $D/result.md || print "(它没有写结论,看完整输出:see-progress -t cx-$T -l)"

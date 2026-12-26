@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Tutti 批量归档与安全空间清理工具（仅用标准库）。
+
+核心守则：
+1. 绝不碰正在运行的 tmux 任务或排队中任务。
+2. 绝不删除带未提交改动或未合入主分支提交的工作树/分支（只用 git worktree remove 与 git branch -d）。
+3. 归档瘦身永远保留核心审计记录（task.md / brief.md / result.md / progress.log / meta.json / exit / commit-* / merge-*）。
+"""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tutti_config
+import tutti_policy as policy
+
+CFG = tutti_config.load()
+HOME = CFG['home']
+WORK = CFG['work']
+TREES = CFG['trees']
+MAIN_BRANCH = CFG['main_branch']
+
+CORE_ROOT_FILES = {
+    'meta.json', 'task.md', 'brief.md', 'result.md', 'progress.log', 'exit',
+    'lint.json', 'commit-msg.md', 'commit-files.txt', 'commit.err',
+    'merge.json', 'merge-check.json', 'merge-check-result.md', 'taken',
+    'ultra.json', 'lifecycle-id', 'injection.md', 'prompt.md', 'runner.zsh',
+    'lifecycle.log', 'task.json', '.vm-origin.json',
+}
+HEAVY_ARCHIVE_DIRS = {'evidence', 'candidates-windows', 'candidate-dev-mac', 'mac-published'}
+HEAVY_BINARY_EXTS = {
+    '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.mp4', '.mov', '.webm',
+    '.dmg', '.exe', '.msi', '.pkg', '.zip', '.tar', '.gz', '.7z', '.rar',
+    '.dump', '.woff', '.woff2', '.ttf', '.otf', '.pdf', '.map',
+}
+
+
+def fmt_bytes(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if abs(n) < 1024 or unit == 'GB':
+            return f'{n:.1f} {unit}' if unit != 'B' else f'{int(n)} B'
+        n /= 1024.0
+    return f'{n:.1f} GB'
+
+
+def dir_size(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.lstat(os.path.join(root, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def get_live_sessions():
+    try:
+        p = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'],
+                           capture_output=True, text=True, timeout=3)
+        absent = any(t in p.stderr.lower() for t in (
+            'no server running', 'no sessions', 'no such file or directory', 'connection refused'
+        ))
+        if p.returncode and not absent:
+            return set(), False
+        return set(p.stdout.splitlines()), True
+    except (OSError, subprocess.TimeoutExpired):
+        return set(), False
+
+
+def task_age_seconds(d, now):
+    for name in ('exit', 'progress.log', 'meta.json'):
+        p = d / name
+        try:
+            return max(0.0, now - p.stat().st_mtime)
+        except OSError:
+            pass
+    try:
+        return max(0.0, now - d.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def cmd_archive(a):
+    if not a.all and a.older_than is None:
+        live, known = get_live_sessions()
+        ended = 0
+        if HOME.exists():
+            for d in HOME.iterdir():
+                if d.is_dir() and not d.is_symlink() and not d.name.startswith('_'):
+                    if 'cx-' + d.name not in live and ((d / 'exit').is_file() or a.include_interrupted):
+                        ended += 1
+        print(f'当前可归档任务：{ended} 件。')
+        print('用法：tutti archive --all [--dry-run] | tutti archive --older-than <小时> [--dry-run]')
+        return 0
+
+    cutoff_sec = (a.older_than * 3600.0) if a.older_than is not None else 0.0
+    now = time.time()
+    moved = 0
+    skipped_live = 0
+    skipped_recent = 0
+
+    with (HOME / '_dispatch.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        live, known = get_live_sessions()
+        if not known:
+            print('无法确认 tmux 会话状态，已取消归档', file=sys.stderr)
+            return 1
+        archive = HOME / '_archive'
+        if archive.is_symlink():
+            print('归档目录不能是符号链接', file=sys.stderr)
+            return 1
+        if not a.dry_run:
+            archive.mkdir(exist_ok=True)
+        for d in sorted(HOME.iterdir(), key=lambda p: p.name):
+            if not d.is_dir() or d.is_symlink() or d.name.startswith('_'):
+                continue
+            if 'cx-' + d.name in live or (d / 'queued').is_file():
+                skipped_live += 1
+                continue
+            if not (d / 'exit').is_file() and not a.include_interrupted:
+                continue
+            if cutoff_sec > 0 and task_age_seconds(d, now) < cutoff_sec:
+                skipped_recent += 1
+                continue
+            dest = archive / d.name
+            if dest.exists():
+                dest = archive / (d.name + '-' + str(time.time_ns()))
+            if a.dry_run:
+                print(f'  [预演] 归档 {d.name}')
+            else:
+                policy.finish_task(d)
+                d.rename(dest)
+            moved += 1
+
+    tag = '预演将归档' if a.dry_run else '已归档'
+    print(f'{tag} {moved} 件任务（跳过在跑 {skipped_live} 件、未到时限 {skipped_recent} 件）。')
+    return 0
+
+
+def compact_meta_files(dry_run=False):
+    """压缩超过 64 KiB 且含冗长 baseline.dirty/status 的历史 meta.json，无损保留其余全部元信息。"""
+    scanned = 0
+    compacted = 0
+    saved = 0
+    roots = []
+    if HOME.exists():
+        roots.append(HOME)
+    arch = HOME / '_archive'
+    if arch.is_dir():
+        roots.append(arch)
+
+    live, _ = get_live_sessions()
+    for root in roots:
+        for entry in os.scandir(root):
+            if root == HOME and entry.name.startswith('_'):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if root == HOME and ('cx-' + entry.name in live or not (Path(entry.path) / 'exit').is_file()):
+                continue
+            mf = Path(entry.path) / 'meta.json'
+            try:
+                st = mf.stat()
+            except OSError:
+                continue
+            scanned += 1
+            if st.st_size <= 65536:
+                continue
+            try:
+                data = json.loads(mf.read_text(encoding='utf-8', errors='replace'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or not isinstance(data.get('baseline'), dict):
+                continue
+            b = data['baseline']
+            if len(json.dumps(b, ensure_ascii=False)) <= 8192:
+                continue
+            dirty_list = b.get('dirty')
+            dirty_count = len(dirty_list) if isinstance(dirty_list, list) else b.get('dirty_count', 0)
+            new_baseline = {
+                'work': b.get('work', ''),
+                'head': b.get('head', ''),
+                'base': b.get('base', ''),
+                'branch': b.get('branch', ''),
+                'captured': b.get('captured', ''),
+                'dirty_count': dirty_count,
+                'compacted': True,
+            }
+            data['baseline'] = new_baseline
+            new_text = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+            new_size = len(new_text.encode('utf-8'))
+            if new_size >= st.st_size:
+                continue
+            saved += (st.st_size - new_size)
+            compacted += 1
+            if not dry_run:
+                policy.atomic(mf, new_text)
+                try:
+                    os.utime(mf, (st.st_atime, st.st_mtime))
+                except OSError:
+                    pass
+    return scanned, compacted, saved
+
+
+def clean_worktrees(dry_run=False, include_all=False):
+    """仅清理工作区完全干净且分支已完整合入 dev 的工作树；脏工作树与未合入提交一律保留。"""
+    if not WORK.exists() or not TREES.exists():
+        return dict(removed=0, saved=0, skipped_live=0, skipped_dirty=0, skipped_unmerged=0, skipped_other=0, failed=0)
+    live, known = get_live_sessions()
+    if not known:
+        print('警告：无法确认 tmux 状态，跳过工作树清理', file=sys.stderr)
+        return dict(removed=0, saved=0, skipped_live=0, skipped_dirty=0, skipped_unmerged=0, skipped_other=0, failed=0)
+
+    if not dry_run:
+        subprocess.run(['git', '-C', str(WORK), 'worktree', 'prune'], capture_output=True, text=True)
+
+    wt_out = subprocess.run(['git', '-C', str(WORK), 'worktree', 'list', '--porcelain'],
+                            capture_output=True, text=True).stdout
+    entries, cur = [], {}
+    for line in wt_out.splitlines():
+        if not line.strip():
+            if cur:
+                entries.append(cur)
+                cur = {}
+        elif line.startswith('worktree '):
+            cur['path'] = line[9:]
+        elif line.startswith('branch '):
+            cur['branch'] = line[7:].removeprefix('refs/heads/')
+        elif line == 'detached':
+            cur['detached'] = True
+    if cur:
+        entries.append(cur)
+
+    res = dict(removed=0, saved=0, skipped_live=0, skipped_dirty=0, skipped_unmerged=0, skipped_other=0, failed=0)
+    for e in entries:
+        p = Path(e['path'])
+        if p.parent != TREES or not p.exists():
+            continue
+        is_tutti = p.name.startswith(('cx-', 'ultra-'))
+        if not is_tutti and not include_all:
+            res['skipped_other'] += 1
+            continue
+        task_name = p.name.removeprefix('cx-').removeprefix('ultra-')
+        if 'cx-' + task_name in live:
+            res['skipped_live'] += 1
+            continue
+        st = subprocess.run(['git', '-C', str(p), 'status', '--porcelain'], capture_output=True, text=True)
+        if st.returncode != 0 or st.stdout.strip():
+            res['skipped_dirty'] += 1
+            continue
+        br = e.get('branch')
+        if not br:
+            res['skipped_unmerged'] += 1
+            continue
+        anc = subprocess.run(['git', '-C', str(WORK), 'merge-base', '--is-ancestor', br, MAIN_BRANCH])
+        if anc.returncode != 0:
+            res['skipped_unmerged'] += 1
+            continue
+        sz = dir_size(p)
+        if dry_run:
+            print(f'  [预演] 清理工作树 {p.name}（分支 {br}，{fmt_bytes(sz)}）')
+            res['removed'] += 1
+            res['saved'] += sz
+        else:
+            r = subprocess.run(['git', '-C', str(WORK), 'worktree', 'remove', str(p)], capture_output=True, text=True)
+            if r.returncode != 0:
+                res['failed'] += 1
+                continue
+            # 安全删除分支（小写 -d，确保只删已合入分支）
+            subprocess.run(['git', '-C', str(WORK), 'branch', '-d', br], capture_output=True, text=True)
+            res['removed'] += 1
+            res['saved'] += sz
+    return res
+
+
+def clean_old_archive_attachments(days, dry_run=False):
+    """清理归档超过 N 天任务中的大体积附件、构建包与证据目录，保留全部核心文本记录。"""
+    arch = HOME / '_archive'
+    if not arch.is_dir():
+        return 0, 0, 0
+    now = time.time()
+    cutoff = days * 86400.0
+    dirs_touched = 0
+    files_removed = 0
+    saved = 0
+
+    for entry in os.scandir(arch):
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        d = Path(entry.path)
+        if task_age_seconds(d, now) < cutoff:
+            continue
+        dir_saved = 0
+        orig_mtime = d.stat().st_mtime
+
+        # 1. 清理已知重型构建/证据子目录（如 evidence/、candidates-windows/ 等）
+        removed_dirs = set()
+        for root, dirs, files in os.walk(d, topdown=True):
+            rp = Path(root)
+            for dn in list(dirs):
+                if dn in HEAVY_ARCHIVE_DIRS:
+                    sub = rp / dn
+                    if not sub.is_symlink():
+                        sz = dir_size(sub)
+                        if sz > 0:
+                            dir_saved += sz
+                            files_removed += 1
+                            if not dry_run:
+                                shutil.rmtree(sub, ignore_errors=True)
+                    dirs.remove(dn)
+                    removed_dirs.add(sub)
+        # 2. 清理剩余目录里的重型二进制/媒体文件与超大日志（跳过已移除的重型子目录）
+        for root, dirs, files in os.walk(d, topdown=False):
+            rp = Path(root)
+            if any(rp == rd or rd in rp.parents for rd in removed_dirs):
+                continue
+            for fn in files:
+                p = rp / fn
+                if rp == d and fn in CORE_ROOT_FILES:
+                    continue
+                try:
+                    st = p.lstat()
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    sz = st.st_size
+                except OSError:
+                    continue
+                ext = p.suffix.lower()
+                # 超大 full.log（>2 MiB）截断保留末尾 64 KiB
+                if rp == d and fn == 'full.log' and sz > 2 * 1024 * 1024:
+                    keep_bytes = 65536
+                    dir_saved += sz - keep_bytes
+                    files_removed += 1
+                    if not dry_run:
+                        try:
+                            with p.open('rb') as f:
+                                f.seek(-keep_bytes, 2)
+                                tail = f.read().split(b'\n', 1)[-1]
+                            header = '（历史归档日志已由 tutti gc 截断，仅保留末尾 64 KiB）\n'.encode('utf-8')
+                            p.write_bytes(header + tail)
+                            os.utime(p, (st.st_atime, st.st_mtime))
+                        except OSError:
+                            pass
+                    continue
+                # 清理大体积二进制/媒体/安装包，或非根目录 >1 MiB 的大 HTML/JSON 证据文件
+                is_heavy_bin = ext in HEAVY_BINARY_EXTS and sz >= 128 * 1024
+                is_heavy_noncore = (rp != d) and sz >= 512 * 1024 and ext in ('.html', '.json', '.js', '.log', '.txt', '')
+                if is_heavy_bin or is_heavy_noncore:
+                    dir_saved += sz
+                    files_removed += 1
+                    if not dry_run:
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+            if rp != d and not dry_run:
+                try:
+                    if not any(rp.iterdir()):
+                        rp.rmdir()
+                except OSError:
+                    pass
+
+        if dir_saved > 0:
+            dirs_touched += 1
+            saved += dir_saved
+            if not dry_run:
+                try:
+                    os.utime(d, (orig_mtime, orig_mtime))
+                except OSError:
+                    pass
+    return dirs_touched, files_removed, saved
+
+
+def clean_staged_copies(days, dry_run=False):
+    """清理归档超过 N 天的文稿道任务里拷入的重复输入稿件（保留 result.md 等核心记录）。"""
+    arch = HOME / '_archive'
+    if not arch.is_dir():
+        return 0, 0, 0
+    now = time.time()
+    cutoff = days * 86400.0
+    dirs_touched = 0
+    files_removed = 0
+    saved = 0
+    for entry in os.scandir(arch):
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        d = Path(entry.path)
+        if task_age_seconds(d, now) < cutoff:
+            continue
+        m = policy.read_meta_slim(d / 'meta.json')
+        staged = m.get('staged') or []
+        if not isinstance(staged, list) or not staged:
+            continue
+        dir_saved = 0
+        for fn in staged:
+            if not isinstance(fn, str) or '/' in fn or fn in CORE_ROOT_FILES:
+                continue
+            p = d / fn
+            try:
+                st = p.lstat()
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                dir_saved += st.st_size
+                files_removed += 1
+                if not dry_run:
+                    p.unlink()
+            except OSError:
+                continue
+        if dir_saved > 0:
+            dirs_touched += 1
+            saved += dir_saved
+    return dirs_touched, files_removed, saved
+
+
+def cmd_gc(a):
+    explicit = any([a.compact_meta, a.worktrees, a.all_worktrees, a.archive_days is not None, a.staged_days is not None])
+    do_compact = a.compact_meta or not explicit
+    do_wt = a.worktrees or a.all_worktrees or not explicit
+    archive_days = a.archive_days if a.archive_days is not None else (30 if not explicit else None)
+    staged_days = a.staged_days
+
+    prefix = '[预演] ' if a.dry_run else ''
+    total_saved = 0
+
+    if do_compact:
+        scanned, compacted, saved = compact_meta_files(dry_run=a.dry_run)
+        total_saved += saved
+        print(f'{prefix}meta.json 瘦身：扫描 {scanned} 份，压缩 {compacted} 份，释放 {fmt_bytes(saved)}')
+
+    if do_wt:
+        wr = clean_worktrees(dry_run=a.dry_run, include_all=a.all_worktrees)
+        total_saved += wr['saved']
+        print(
+            f"{prefix}工作树清理：移除 {wr['removed']} 个已合入且干净的工作树，释放 {fmt_bytes(wr['saved'])}"
+            f"（安全保留：脏工作区 {wr['skipped_dirty']}、未合入 {wr['skipped_unmerged']}、运行中 {wr['skipped_live']}、非 Tutti 工作树 {wr['skipped_other']}）"
+        )
+
+    if archive_days is not None:
+        dt, fr, saved = clean_old_archive_attachments(archive_days, dry_run=a.dry_run)
+        total_saved += saved
+        print(f'{prefix}归档大附件清理（>{archive_days} 天）：处理 {dt} 个任务目录，清理 {fr} 项重型附件，释放 {fmt_bytes(saved)}（核心文本与近 {archive_days} 天归档完整保留）')
+
+    if staged_days is not None:
+        dt, fr, saved = clean_staged_copies(staged_days, dry_run=a.dry_run)
+        total_saved += saved
+        print(f'{prefix}文稿道输入副本清理（>{staged_days} 天）：处理 {dt} 个任务目录，清理 {fr} 个副本，释放 {fmt_bytes(saved)}')
+
+    print(f'{prefix}预计共释放：{fmt_bytes(total_saved)}' if a.dry_run else f'本次共释放磁盘空间：{fmt_bytes(total_saved)}')
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='tutti', description='Tutti 批量归档与安全清理')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    ar = sub.add_parser('archive', help='批量归档已结束任务到 _archive/')
+    ar.add_argument('--all', action='store_true', help='归档全部已结束任务')
+    ar.add_argument('--older-than', type=float, default=None, help='只归档结束超过指定小时数的任务')
+    ar.add_argument('--include-interrupted', action='store_true', help='同时归档已中断（无 exit 且会话不在）的任务')
+    ar.add_argument('--dry-run', action='store_true', help='只预览，不移动文件')
+
+    gc = sub.add_parser('gc', help='安全瘦身 meta.json、清理已合入工作树与超期大附件')
+    gc.add_argument('--dry-run', action='store_true', help='只预览，不删改任何文件')
+    gc.add_argument('--compact-meta', action='store_true', help='压缩历史超大 meta.json 的 baseline 冗余字段')
+    gc.add_argument('--worktrees', action='store_true', help='清理已合入主分支且工作区干净的 Tutti 工作树（cx-/ultra-）')
+    gc.add_argument('--all-worktrees', action='store_true', help='连同非 Tutti 的已合入干净工作树一起清理（仍跳过脏树和未合入分支）')
+    gc.add_argument('--archive-days', type=int, default=None, help='清理超过 N 天归档任务中的重型附件与构建包（默认 30 天）')
+    gc.add_argument('--staged-days', type=int, default=None, help='清理超过 N 天归档文稿道任务的输入稿件副本')
+
+    a = p.parse_args(argv)
+    return cmd_archive(a) if a.cmd == 'archive' else cmd_gc(a)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""无人值守派活；只在明确调用时启动 tmux/模型，dry-run 完全不写文件。"""
+import argparse
+import datetime
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tutti_config
+import tutti_policy as policy
+import uuid
+
+CFG = tutti_config.load()
+BASE = CFG['base']
+HOME = CFG['home']
+WORK = CFG['work']
+TREES = CFG['trees']
+SHARE = tuple(CFG['share_symlinks'])
+AUTHOR_PREFIX = CFG['author_prefix']
+
+def _load_queue_mod():
+    loader = importlib.machinery.SourceFileLoader('tutti_queue_mod', str(BASE / 'tutti-queue'))
+    spec = importlib.util.spec_from_loader('tutti_queue_mod', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+def git(*a, cwd=WORK):
+    return subprocess.run(['git', '-C', str(cwd), *a], capture_output=True, text=True)
+
+def shared_code_tasks(live):
+    """还在主树里跑的代码道任务：它们和新来的同目录任务会互相踩。"""
+    found = []
+    for d in HOME.iterdir() if HOME.exists() else []:
+        if not d.is_dir() or d.name.startswith('_') or 'cx-' + d.name not in live:
+            continue
+        try:
+            m = json.loads((d / 'meta.json').read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict) and m.get('lane') == 'code' and not m.get('worktree'):
+            found.append(d.name)
+    return sorted(found)
+
+def make_tree(name, start=None, ultra=False, child=False):
+    """从主树当前提交开一棵独立工作树和任务分支；失败就抛错，不留半截。"""
+    prefix = 'ultra-' if ultra else 'cx-'
+    tree, branch = TREES / (prefix + name), 'codex/' + prefix + name
+    if tree.exists():
+        raise ValueError('工作树目录已存在：' + str(tree))
+    if git('rev-parse', '--verify', '--quiet', 'refs/heads/' + branch).returncode == 0:
+        raise ValueError('任务分支已存在：' + branch)
+    resolved = git('rev-parse', '--verify', '--end-of-options', (start or 'HEAD') + '^{commit}')
+    if resolved.returncode:
+        raise ValueError('起点不是有效提交或分支：' + (start or 'HEAD'))
+    base = resolved.stdout.strip()
+    TREES.mkdir(parents=True, exist_ok=True)
+    r = git('worktree', 'add', '-b', branch, str(tree), base)
+    if r.returncode:
+        raise ValueError('开工作树失败：' + r.stderr.strip())
+    if ultra or child:
+        return tree, branch, base  # Ultra 不继承主树数据库配置或共享可写目录
+    # 软链不是目录，.gitignore 里带斜杠的规则认不出它；记进本仓库的本地排除表，免得被当成新文件。
+    exclude = WORK / '.git/info/exclude'
+    have = exclude.read_text().splitlines() if exclude.exists() else []
+    for rel in SHARE:
+        src, dst = WORK / rel, tree / rel
+        if src.exists() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.symlink_to(src)
+        if '/' + rel not in have:
+            with exclude.open('a') as f:
+                f.write('/' + rel + '\n')
+    return tree, branch, base
+
+def sessions():
+    try:
+        p = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'],
+                           capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError('无法检查 tmux 会话：' + str(e))
+    absent = any(t in p.stderr.lower() for t in ('no server running', 'no sessions', 'no such file or directory', 'connection refused'))
+    if p.returncode and not absent:
+        raise ValueError('无法检查 tmux 会话：' + p.stderr.strip())
+    # 沙箱拒绝访问套接字不是“没有会话”；不能据此放行运维道。
+    if p.returncode and any(s in p.stderr.lower() for s in ('operation not permitted', 'permission denied')):
+        raise ValueError('无法检查 tmux 会话：没有访问权限')
+    return set(p.stdout.splitlines())
+
+def occupants(live):
+    found = []
+    if not HOME.exists():
+        return found
+    for d in HOME.iterdir():
+        if not d.is_dir() or d.name.startswith('_') or d.is_symlink():
+            continue
+        try:
+            m = json.loads((d / 'meta.json').read_text())
+        except (OSError, ValueError):
+            m = {}
+        if (not isinstance(m, dict) or m.get('sandbox') not in ('full', 'workspace')) and 'cx-' + d.name in live:
+            found.append(d.name + '（权限未知）')
+            continue
+        if isinstance(m, dict) and (m.get('sandbox') == 'full' or m.get('lane') == 'ops'):
+            if 'cx-' + d.name in live:
+                found.append(d.name)
+    return sorted(found)
+
+def plan(args):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', args.name):
+        raise ValueError('名字只许小写字母、数字、连字符，首字不能是连字符')
+    task = Path(args.task).expanduser().resolve()
+    if not task.is_file():
+        raise ValueError('需求文件不存在：' + str(task))
+    config = json.loads((BASE / 'engines.json').read_text())
+    engine = config[args.engine]
+    if not engine.get('ready') or not engine.get('command'):
+        raise ValueError('这个引擎还没接好：' + args.engine)
+    if args.engine == 'gemini' and (args.full or args.worktree or args.ultra or args.parent):
+        raise ValueError('Gemini 只走文稿道：在任务目录里改稿，不接 --full / --worktree / --ultra')
+    if args.stage and args.engine != 'gemini':
+        raise ValueError('--stage 只给 Gemini 文稿道用')
+    if args.engine == 'claude' and args.full:
+        raise ValueError('Claude 引擎不接放开档')
+    if args.engine == 'claude' and args.worktree:
+        raise ValueError('Claude 引擎只使用固定仓库目录，请去掉 --worktree')
+    if args.full and args.worktree:
+        raise ValueError('运维道不使用独立工作树；请去掉 --full 或 --worktree')
+    if args.ultra:
+        if args.full or args.parent or args.engine != 'codex':
+            raise ValueError('--ultra 只走 Codex 代码道，不能与 --full/--parent 混用')
+        args.worktree = True
+    elif any(getattr(args, k) is not None for k in ('max_children', 'max_rounds', 'max_total')):
+        raise ValueError('上限参数只用于 --ultra')
+    for k in ('max_children', 'max_rounds', 'max_total'):
+        if getattr(args, k) is not None and getattr(args, k) < 1:
+            raise ValueError('上限必须是正整数')
+    if args.base and not args.worktree:
+        raise ValueError('--base 必须与 --worktree 或 --ultra 一起用')
+    if args.parent or args.round is not None or args.slot is not None:
+        if not args.parent or not re.fullmatch(r'[a-z0-9][a-z0-9-]*', args.parent) or type(args.round) is not int or args.round < 1 or not args.slot or not re.fullmatch(r'[0-9]{2,}', args.slot) or int(args.slot) < 1:
+            raise ValueError('子任务必须提供合法的 --parent、--round、--slot')
+        if not args.worktree or args.full or args.engine != 'codex':
+            raise ValueError('Ultra 子任务必须使用 Codex 独立工作树代码道')
+        if args.name != f'{args.parent}-r{args.round}-{args.slot}':
+            raise ValueError('子任务名字与 parent/round/slot 不匹配')
+    tree = TREES / (('ultra-' if args.ultra else 'cx-') + args.name) if args.worktree else WORK
+    body = task.read_text(errors='replace')
+    meta = dict(engine=args.engine, model=args.model or os.environ.get('TUTTI_MODEL') or os.environ.get('CX_MODEL', engine['model']),
+                effort=args.effort or os.environ.get('CX_EFFORT', engine['effort']),
+                tier=engine['tier'], sandbox='full' if args.full else 'workspace',
+                lane='ops' if args.full else 'code',
+                started=datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+                task_title=body.splitlines()[0] if body.splitlines() else '（空需求）',
+                worktree=args.worktree, title=args.title or '',
+                owner=(getattr(args, 'from') or CFG['owner'] or '未署名').strip())
+    blocked = CFG.get('blocked_models', {}).get(args.engine, [])
+    if any(tok.lower() in meta['model'].lower() for tok in blocked):
+        raise ValueError(f'模型 {meta["model"]} 在当前配置中被禁止派发给 {args.engine}')
+    if args.parent:
+        meta.update(parent=args.parent, round=args.round, slot=args.slot, effort=args.effort or 'medium')
+    if args.ultra:
+        planner = args.model or CFG.get('ultra_planner_model') or engine['model']
+        meta.update(mode='ultra', model=planner, effort=args.effort or 'high', worktree=True,
+                    tree=str(tree), branch='codex/ultra-' + args.name,
+                    ultra={k: getattr(args, k) if getattr(args, k) is not None else v
+                           for k, v in (('max_children', 16), ('max_rounds', 6), ('max_total', 60))})
+    d = HOME / args.name
+    if args.ultra:
+        cmd = [str(BASE / 'tutti-ultra'), args.name]
+        return d, body, meta, cmd, tree
+    if args.engine == 'gemini':
+        from gemini_policy import command as gcommand
+        staged = [Path(x).expanduser().resolve() for x in args.stage]
+        for x in staged:
+            if not x.is_file():
+                raise ValueError('要拷进任务目录的稿子不存在：' + str(x))
+        if len({x.name for x in staged}) != len(staged):
+            raise ValueError('拷进任务目录的稿子重名')
+        meta.update(lane='docs', sandbox='workspace', staged=[x.name for x in staged], staged_from=[str(x) for x in staged])
+        cmd = gcommand(meta['model'], str(d), str(BASE))
+        return d, body, meta, cmd, d
+    if args.engine == 'claude':
+        from claude_policy import command
+        cmd = command(engine['command'], meta['model'], str(WORK), str(d), str(BASE))
+        meta['effort'] = 'medium'
+    else:
+        cmd = list(engine['command']) + ['-m', meta['model'], '-c',
+              'model_reasoning_effort=' + json.dumps(meta['effort']), '-c',
+              'service_tier=' + json.dumps(meta['tier']), '-s',
+              'danger-full-access']
+        if not args.full:
+            cmd += ['--add-dir', str(d)]
+        if args.worktree:
+            meta['tree'], meta['branch'] = str(tree), 'codex/cx-' + args.name
+        cmd += ['-C', str(tree), '-']
+    return d, body, meta, cmd, tree
+
+COMMIT_STEP = '''# 独立工作树：沙箱里提交不了，这里按任务留下的清单点名暂存并提交到任务分支。
+if [[ -s {d}/commit-msg.md && -s {d}/commit-files.txt ]]; then
+  cd {tree}
+  files=("${{(@f)$(grep -v '^[[:space:]]*$' {d}/commit-files.txt)}}")
+  if git add -- $files 2> {d}/commit.err && git commit -q -F {d}/commit-msg.md 2>> {d}/commit.err; then
+    print "提交：$(git rev-parse --short HEAD)（分支 $(git branch --show-current)，$(git diff --name-only HEAD~1 HEAD | wc -l | tr -d ' ') 个文件）" >> {d}/result.md
+  else
+    print "代办提交失败：$(tail -1 {d}/commit.err)" >> {d}/result.md
+  fi
+  left=$(git status --porcelain | wc -l | tr -d ' ')
+  (( left )) && print "工作树里还有 $left 处没提交的改动" >> {d}/result.md
+fi'''
+
+TREE_NOTE = '''本次在独立工作树 {tree} 里施工，任务分支 {branch}，其他任务可能同时在各自工作树中并行开发。
+只改这棵树里的文件；不切分支、不动主分支 {main_branch}、不碰主树 {main} 的工作区、不合并、不推送。
+若工作树中存在软链回主树的共享只读目录或配置，只读使用，不许修改或提交。
+提交由派活工具在你结束后代办：把完整提交说明写进 {d}/commit-msg.md，把要提交的文件逐行写进 {d}/commit-files.txt（相对工作树的路径，一行一个，只列自己改的文件）。两份都在才会自动提交，提交号会追加到 result.md 末尾。不要自行 git add / git commit。'''
+
+ULTRA_CHILD_NOTE = """你是 Ultra 子任务，工作树 {tree}，分支 {branch}。只修改需求中允许文件，不能写主树、其他任务树、共享环境或 Git 元数据。
+不连远端、不碰生产和数据库、不启停服务、不运行或新建迁移，不推送、不部署，不自行派活。
+本树没有继承主树的环境配置；需要外部环境才能验的项目如实列为未验，不自行复制配置。
+提交由派活工具代办：将完整提交说明写入 {d}/commit-msg.md，将自己修改且允许的具体相对文件逐行写入 {d}/commit-files.txt，不列目录和通配符。不要自己 git add/commit。
+只读验收无需提交文件；结论最多十行，写明真实检查、退出码、基线和未验范围。"""
+
+def main():
+    p = argparse.ArgumentParser(description='派一件后台活；默认 Codex、代码道')
+    p.add_argument('name', help='任务名字')
+    p.add_argument('task', help='需求文件')
+    p.add_argument('--engine', choices=['codex', 'kimi', 'glm', 'claude', 'gemini'], default='codex')
+    p.add_argument('--title', default='', help='中文简介，可留空')
+    p.add_argument('--effort', choices=['low', 'medium', 'high', 'xhigh'], help='推理档位')
+    p.add_argument('--parent', help='Ultra 主任务名')
+    p.add_argument('--round', type=int, help='Ultra 轮次')
+    p.add_argument('--slot', help='Ultra 子任务序号')
+    p.add_argument('--base', help='独立工作树起点，默认主树 HEAD')
+    for flag in ('max-children', 'max-rounds', 'max-total'):
+        p.add_argument('--' + flag, type=int, help='Ultra 上限，默认 16 / 6 / 60')
+    p.add_argument('--ultra', action='store_true', help='Astra 多轮监工，仅代码道')
+    p.add_argument('--model', help='指定型号；Claude 不允许 Opus')
+    p.add_argument('--from', default='', help='谁派的（席位名）；也可用环境变量 TUTTI_FROM')
+    for flag in ('full', 'worktree', 'force', 'dry-run', 'queue', 'no-queue'):
+        p.add_argument('--' + flag, action='store_true')
+    p.add_argument('--priority', type=int, default=0, help='排队优先级（越大越靠前，默认 0）')
+    p.add_argument('--why', help='选 Astra 的理由')
+    p.add_argument('--stage', action='append', default=[], help='文稿道：派活时拷进任务目录的稿子文件，可多次')
+    p.add_argument('--kind', choices=policy.KINDS)
+    p.add_argument('--environment', choices=policy.ENV_NAMES, help='红项适用环境，默认按道与需求推断')
+    p.add_argument('--no-lint', action='store_true', help='跳过自检并留痕；不跳过重名和型号检查')
+    a = p.parse_args()
+    created = launched = False
+    try:
+        d, body, meta, cmd, tree = plan(a)
+        lint_result = policy.preflight(a, body, meta)
+        meta.update(task_name=a.name, task_id=uuid.uuid4().hex)
+        print(policy.estimate(meta))
+        if a.dry_run:
+            print('预演：只写自检审计，不建任务或工作树、不启动引擎、不实际占号；派出重新核验。')
+            meta['migration'] = policy.reserve(a.name, tree, dry=True)
+            print(policy.rule_prompt(meta))
+            print('执行目录：' + str(tree) + ('（派出时才创建）' if a.worktree else ''))
+            print('命令：' + shlex.join(cmd) + ' < ' + shlex.quote(str(d / 'prompt.md')))
+            print('元信息：' + str(d / 'meta.json'))
+            print(json.dumps(meta, ensure_ascii=False, indent=2))
+            return 0
+        if not shutil.which('tmux') or not shutil.which(cmd[0]):
+            raise ValueError('找不到 tmux 或引擎程序')
+        HOME.mkdir(parents=True, exist_ok=True)
+        tq = _load_queue_mod()
+        enqueued = False
+        sync_worktree_launch = False
+        queue_reason = ''
+        queue_pos = 0
+        # 短锁只做重名、占道、槽位判断与任务目录落盘；耗时的 git worktree add 完全移出全局锁。
+        with (HOME / '_dispatch.lock').open('a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            live = sessions()
+            if 'cx-' + a.name in live:
+                raise ValueError('cx-' + a.name + ' 还在跑，先结束或换名')
+            if d.exists():
+                raise ValueError('同名任务目录已存在，请先归档或换名；不会覆盖旧记录')
+            for previous in sorted(HOME.iterdir()):
+                if (previous.is_dir() and not previous.is_symlink() and not previous.name.startswith('_')
+                        and (previous/'meta.json').is_file() and not (previous/'exit').exists()
+                        and not (previous/'queued').is_file() and 'cx-'+previous.name not in live):
+                    print(previous.name+' 上次异常中断，未留下结论' if not (previous/'result.md').is_file() else previous.name+' 上次异常中断，已有结论可查')
+            busy = occupants(live)
+            if a.full and busy and not a.force and not a.queue:
+                raise ValueError('运维道被 ' + '、'.join(busy) + ' 占着；拒绝派出（明确强制才用 --force，或加 --queue 排队）')
+            if not a.full and not a.worktree and not a.force and not a.queue and meta['lane'] == 'code':
+                same = shared_code_tasks(live)
+                if same:
+                    raise ValueError('主树里已有 ' + '、'.join(same) + ' 在改代码；并行请加 --worktree（各用各的树），确认两趟不碰同一批文件才用 --force')
+            # 锁内检查 HEAD 是否前进：没变直接复用预检基线，避免高并发派活时重复跑 git status 和重复写审计文件。
+            cur_head = git('rev-parse', 'HEAD').stdout.strip()
+            base_moved = cur_head != meta['baseline']['head']
+            if not base_moved and a.base:
+                cur_base = git('rev-parse', '--verify', '--end-of-options', a.base + '^{commit}').stdout.strip()
+                base_moved = cur_base != meta['baseline']['base']
+            if base_moved:
+                lint_result = policy.preflight(a, body, meta)
+            if a.worktree:
+                # 提前在锁内做轻量的目录与分支重名校验（<5ms），真正的 git worktree add 放到锁外异步并行执行。
+                prefix = 'ultra-' if a.ultra else 'cx-'
+                branch = 'codex/' + prefix + a.name
+                if tree.exists():
+                    raise ValueError('工作树目录已存在：' + str(tree))
+                if git('rev-parse', '--verify', '--quiet', 'refs/heads/' + branch).returncode == 0:
+                    raise ValueError('任务分支已存在：' + branch)
+                meta['base'] = meta['baseline']['base']
+
+            cfg = tq.load_config()
+            running_by_lane, _, _, queued_items = tq.scan_state(live)
+            lane = meta['lane']
+            lane_key = lane if lane in ('code', 'docs', 'ops') else 'code'
+            lane_limit = {'code': cfg['max_code'], 'docs': cfg['max_docs'], 'ops': cfg['max_ops']}[lane_key]
+            running_total = sum(running_by_lane.values())
+            same_lane_queued = sum(1 for item in queued_items if item['lane'] == lane_key)
+            avail_mb = tq.available_memory_mb() if (not a.no_queue and running_total >= cfg['min_floor_tasks']) else 999999
+
+            # 判定是否交由并发队列调度池出队：
+            # 1) --worktree 默认交由队列线程池并行开树，彻底消除 7 秒串行开树阻塞派活锁和超时。
+            # 2) 槽位已满、队列暂停、同道已有排队（保 FIFO）或内存低于安全水位时自动入队。
+            should_queue = False
+            if a.queue:
+                should_queue, queue_reason = True, '指定入队'
+            elif not a.no_queue:
+                if tq.is_paused():
+                    should_queue, queue_reason = True, '队列已暂停'
+                elif running_total >= cfg['max_total']:
+                    should_queue, queue_reason = True, f'全局槽位满 {running_total}/{cfg["max_total"]}'
+                elif running_by_lane[lane_key] >= lane_limit:
+                    should_queue, queue_reason = True, f'{lane_key} 槽位满 {running_by_lane[lane_key]}/{lane_limit}'
+                elif same_lane_queued > 0:
+                    should_queue, queue_reason = True, f'前方有 {same_lane_queued} 件排队'
+                elif cfg['min_free_mem_mb'] > 0 and avail_mb < cfg['min_free_mem_mb'] and running_total >= cfg['min_floor_tasks']:
+                    should_queue, queue_reason = True, f'可用内存 {avail_mb} MB < {cfg["min_free_mem_mb"]} MB'
+                elif a.worktree:
+                    should_queue, queue_reason = True, '槽位充足，后台并行开树启动'
+
+            d.mkdir()
+            created = True
+            for src in meta.get('staged_from', ()):
+                shutil.copy2(src, d / Path(src).name)
+            policy.write_json(d / 'meta.json', meta)
+            policy.write_json(d / 'lint.json', lint_result)
+            meta['migration'] = None if meta['lane'] == 'docs' else policy.reserve(a.name, tree, task_id=meta['task_id'])
+            injection = policy.rule_prompt(meta)
+            (d / 'injection.md').write_text(injection)
+            (d / 'task.md').write_text(body)
+            (d / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2) + '\n')
+            (d / 'full.log').touch()
+            stamp = datetime.datetime.now().strftime('%m-%d %H:%M:%S')
+            extra_note = ('\n' + CFG['extra_instructions']) if CFG.get('extra_instructions') else ''
+            author_name = f'{AUTHOR_PREFIX}&{a.engine}'
+            prompt = f'''你是后台无人值守开发与文档席，没有人能中途回答。仓库自身的 AGENTS.md / CLAUDE.md 等规范照常有效。
+开工第一件事：将任务摘要写进 {d}/brief.md，固定格式如下（不写密钥或敏感信息）：
+简介：不超过 12 个字
+目标：一句话，说做完之后有什么变化
+范围：会动什么
+不做：明确不碰什么
+步骤：
+1. 核对现场
+2. 实施需求
+3. 验证与交接
+以上步骤只是格式示例，必须按真实需求写三到七步，不能编造已完成事项。
+汇报可带步骤标记，例如 tutti report {a.name} "40% [2/5] 第二步正在进行"；最后全部完成用 100%。
+开工、每完成一条、遇到阻碍都立即执行 tutti report {a.name} "<百分比> <一句话>"。
+完成或确定受阻时，将十行以内结论写进 {d}/result.md；列完成项、未完成原因、提交号及交接事项。
+需求以外不做；缺少明确授权的破坏性操作或外部变更交回，独立部分继续。提交署名固定为 {author_name}。
+{'Claude 仅在代码道工作：不得连接远端、推送、启停服务或操作生产数据库。' if a.engine == 'claude' else ''}
+{'你在文稿道：工作目录就是本任务目录，只改这里的稿子文件；不碰仓库、不提交、不联网检索、不跑除汇报以外的命令。改完把每一处改动的理由写进 result.md。' if a.engine == 'gemini' else ''}
+{TREE_NOTE.format(tree=tree, branch=meta.get('branch'), main=WORK, main_branch=CFG['main_branch'], d=d) if a.worktree and not a.parent and not a.ultra else ''}
+{ULTRA_CHILD_NOTE.format(tree=tree, branch=meta.get('branch'), d=d) if a.parent else ''}{extra_note}
+{injection}
+需求如下：
+
+{body}'''
+            (d / 'prompt.md').write_text(prompt)
+            spec = dict(
+                name=a.name, lane=meta['lane'], engine=a.engine,
+                worktree=bool(a.worktree), ultra=bool(a.ultra), parent=a.parent or '',
+                base=meta.get('base') or meta['baseline']['base'],
+                branch=meta.get('branch') or '', tree=str(tree), cmd=cmd,
+                force=bool(a.force), priority=int(a.priority), enqueued_at=time.time(),
+            )
+            if should_queue:
+                queue_pos = len(queued_items) + 1
+                (d / 'progress.log').write_text(f'{stamp}  0%  排队中（{queue_reason}）\n')
+                policy.write_json(d / 'queued', spec)
+                enqueued = True
+                launched = True
+            elif a.worktree:
+                # 显式指定 --no-queue 且带 --worktree：先释放全局锁，在锁外开树并启动，不阻塞其他派活。
+                (d / 'progress.log').write_text(f'{stamp}  0%  已派出，正在创建独立工作树…\n')
+                policy.write_json(d / 'queued', spec)
+                sync_worktree_launch = True
+            else:
+                (d / 'progress.log').write_text(stamp + '  0%  已派出，等开工\n')
+                tq.write_runner(d, spec, tree)
+                q = shlex.quote
+                r = subprocess.run(['tmux', 'new-session', '-d', '-s', 'cx-' + a.name,
+                                    '-c', str(tree), '/bin/zsh ' + q(str(d / 'runner.zsh'))],
+                                   capture_output=True, text=True)
+                if r.returncode:
+                    (d / 'exit').write_text('201\n')
+                    policy.finish_task(d)
+                    raise ValueError('tmux 启动失败（记录已保留）：' + r.stderr.strip())
+                launched = True
+
+        if enqueued:
+            tq.ensure_scheduler_running()
+            print(f'已入队：cx-{a.name}（第 {queue_pos} 位，{queue_reason}）；看进度：cx 或 tutti queue')
+            return 0
+        if sync_worktree_launch:
+            if not tq.launch_queued_task(d):
+                raise ValueError('独立工作树创建或启动失败，见任务目录 progress.log')
+            launched = True
+        print('已派出：cx-' + a.name + '；看进度：cx 或 see-progress -t cx-' + a.name)
+        return 0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        if created and not launched:
+            (d / 'exit').write_text('201\n')
+            try:
+                policy.finish_task(d)
+            except (OSError, ValueError) as cleanup_error:
+                print('收尾需复查：' + str(cleanup_error), file=sys.stderr)
+        print('派活失败：' + str(e), file=sys.stderr)
+        return 1
+
+if __name__ == '__main__':
+    sys.exit(main())

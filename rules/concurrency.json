@@ -1,0 +1,10 @@
+{
+  "max_code": 8,
+  "max_docs": 16,
+  "max_ops": 1,
+  "max_total": 20,
+  "min_free_mem_mb": 2048,
+  "min_floor_tasks": 2,
+  "max_builders": 3,
+  "poll_interval": 1.0
+}

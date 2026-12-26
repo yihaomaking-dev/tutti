@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Tutti 的归属三件：wait 等任务结束、take 接手留记号、merge 把任务分支合回主分支。
+
+多个会话同时用任务台时靠这三件不串：任务记着谁派的（meta.json 的 owner），
+谁读了结论、合了提交就留下 taken 记号，合进主树一次只许一个会话（_merge.lock）。
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import tutti_config
+import tutti_policy as policy
+
+CFG = tutti_config.load()
+HOME = CFG['home']
+WORK = CFG['work']
+MAIN_BRANCH = CFG['main_branch']
+
+class Stop(Exception):
+    pass
+
+def meta(d):
+    try:
+        m = json.loads((d / 'meta.json').read_text())
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def taken(d):
+    try:
+        return json.loads((d / 'taken').read_text())
+    except (OSError, ValueError):
+        return None
+
+def live():
+    p = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'], capture_output=True, text=True)
+    return set(p.stdout.splitlines())
+
+def task(name):
+    d = HOME / name.removeprefix('cx-')
+    if not (d / 'meta.json').is_file():
+        raise Stop('没有这一件：' + name)
+    return d
+
+def git(*a):
+    return subprocess.run(['git', '-C', str(WORK), *a], capture_output=True, text=True)
+
+def claim(d, me, force):
+    """留下接手记号；别人的任务、别人接过的任务，不带 --force 不许动。"""
+    owner, t = meta(d).get('owner') or '未署名', taken(d)
+    if t and t.get('by') != me and not force:
+        raise Stop(f'{d.name} 已由 {t.get("by")} 在 {t.get("at")} 接手；不要重复处理')
+    if owner not in (me, '未署名') and not force:
+        raise Stop(f'{d.name} 是 {owner} 派的；确认主人不在、要代为接手才加 --force')
+    (d / 'taken').write_text(json.dumps(dict(by=me, at=datetime.datetime.now().strftime('%m-%d %H:%M:%S')), ensure_ascii=False) + '\n')
+
+def do_wait(a, me):
+    if a.names:
+        ds = [task(n) for n in a.names]
+    else:
+        ds = [d for d in sorted(HOME.iterdir()) if d.is_dir() and not d.name.startswith('_')
+              and meta(d).get('owner') == me and not (d / 'exit').exists()]
+        if not ds:
+            print(me + ' 没有在跑的任务')
+            return 0
+    print('在等：' + '、'.join(d.name for d in ds), flush=True)
+    dead, since = set(), {}
+    while True:
+        pending = [d for d in ds if not (d / 'exit').exists() and d.name not in dead]
+        if not pending:
+            break
+        up = live()
+        for d in pending:
+            if 'cx-' + d.name in up or (d / 'queued').is_file():
+                since.pop(d.name, None)
+            elif time.time() - since.setdefault(d.name, time.time()) > 20:
+                dead.add(d.name)       # 会话没了、又没留退出码：异常中断，不再干等
+        time.sleep(5)
+    for d in ds:
+        m, t = meta(d), taken(d)
+        rc = (d / 'exit').read_text().strip() if (d / 'exit').exists() else '异常中断，没留退出码'
+        print(f'\n══ {d.name}  退出码 {rc}  〔{m.get("owner") or "未署名"} 派〕' + (f'  已由 {t.get("by")} 接手' if t else ''))
+        if m.get('branch'):
+            print(f'分支 {m["branch"]}  工作树 {m.get("tree")}')
+        r = d / 'result.md'
+        print(r.read_text().rstrip() if r.is_file() else '（没有写结论，完整输出在 ' + str(d / 'full.log') + '）')
+    return 0
+
+def do_take(a, me):
+    d = task(a.name)
+    claim(d, me, a.force)
+    print(f'{d.name} 记为已由 {me} 接手')
+    return 0
+
+def do_merge(a, me):
+    d = task(a.name)
+    m = meta(d)
+    if not (d / 'exit').exists():
+        raise Stop('这趟还没结束')
+    branch, tree, base = m.get('branch'), m.get('tree'), m.get('base')
+    if not (branch and tree and base):
+        raise Stop('这趟不是独立工作树任务，没有可合的分支')
+    with (HOME / '_merge.lock').open('a+') as lock:
+        for _ in range(60):                       # 合进主树一次只许一个会话；别人在合就等一分钟
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(1)
+        else:
+            raise Stop('别的会话正在往主树合，稍后再试')
+        claim(d, me, a.force)
+        now = git('branch', '--show-current').stdout.strip()
+        if now != MAIN_BRANCH:
+            raise Stop(f'主树不在 {MAIN_BRANCH} 分支上（现在是 {now or "游离"}），不合')
+        if (Path(git('rev-parse', '--git-dir').stdout.strip() or '.git') / 'CHERRY_PICK_HEAD').exists() or (WORK / '.git/CHERRY_PICK_HEAD').exists():
+            raise Stop('主树里有一次没收尾的拣选，先处理它')
+        commits = git('rev-list', '--reverse', base + '..' + branch).stdout.split()
+        if not commits:
+            raise Stop('任务分支上没有新提交；看 result.md 是不是提交没成')
+        previous = git('rev-parse', 'HEAD').stdout.strip()
+        r = git('cherry-pick', *commits)
+        if r.returncode:
+            git('cherry-pick', '--abort')
+            raise Stop('合不进去，已撤回这次拣选，主树没变：\n' + '\n'.join(l for l in (r.stderr or r.stdout).splitlines() if l.strip() and not l.startswith('hint:')))
+        print(f'已合进 {MAIN_BRANCH}：' + git('log', '--oneline', f'-{len(commits)}').stdout.strip().replace('\n', '；'))
+        w = git('worktree', 'remove', tree)
+        if w.returncode:
+            print('工作树没移走（里面还有没提交的东西），留着待看：' + tree)
+        else:
+            git('branch', '-D', branch)
+            print('工作树与任务分支已收掉')
+        policy.launch_check(d, previous)
+    return 0
+
+def main():
+    p = argparse.ArgumentParser(prog='tutti', description=__doc__.split('\n')[0])
+    sub = p.add_subparsers(dest='cmd', required=True)
+    for name, hlp in (('wait', '等任务结束并打出结论；不给名字就等自己派的'), ('take', '接手一趟任务，留记号'), ('merge', '把独立工作树任务的提交合回主分支')):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument('names' if name == 'wait' else 'name', **({'nargs': '*'} if name == 'wait' else {}))
+        s.add_argument('--from', default='', help='你是哪一席；也可用环境变量 TUTTI_FROM')
+        if name != 'wait':
+            s.add_argument('--force', action='store_true', help='代别人接手，或覆盖别人的接手记号')
+    a = p.parse_args()
+    me = (getattr(a, 'from') or os.environ.get('TUTTI_FROM') or '').strip()
+    try:
+        if not me and not (a.cmd == 'wait' and a.names):
+            raise Stop('要说明你是哪一席：--from <席位名>，或设环境变量 TUTTI_FROM')
+        return {'wait': do_wait, 'take': do_take, 'merge': do_merge}[a.cmd](a, me)
+    except (Stop, OSError, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+if __name__ == '__main__':
+    sys.exit(main())

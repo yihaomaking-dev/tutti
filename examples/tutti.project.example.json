@@ -1,0 +1,10 @@
+{
+  "main_branch": "main",
+  "share_symlinks": [".venv"],
+  "migrations_dir": "",
+  "check_cmd": "pytest",
+  "notify_cmd": "",
+  "require_why_models": [],
+  "blocked_models": {},
+  "extra_instructions": ""
+}

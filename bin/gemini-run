@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""从标准输入读需求并转为 agy -p 参数。"""
+import os
+import sys
+
+prompt = sys.stdin.read()
+if not prompt.strip():
+    sys.exit('gemini-run：需求为空')
+os.execvp('agy', ['agy'] + sys.argv[1:] + ['-p=' + prompt])

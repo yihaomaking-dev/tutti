@@ -1,0 +1,3320 @@
+#!/usr/bin/env python3
+"""cx：标准库 curses 后台任务台。q 只退出界面。"""
+import colorsys
+import math
+import random
+from collections import OrderedDict, deque
+from functools import lru_cache
+import curses
+import datetime
+import fcntl
+import json
+import locale
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import termios
+import unicodedata
+import tutti_config
+import tutti_policy as policy
+
+CFG = tutti_config.load()
+BASE = CFG['base']
+os.environ.setdefault('TUTTI_FROM', CFG['owner'])
+HOME = CFG['home']
+TABS = ['进度', '输出', '需求', '结论']
+FILES = ['progress.log', 'full.log', 'task.md', 'result.md']
+STOP_CODE = 200
+ANSI = re.compile(r'\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]')
+CTRL_ASCII = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+PROGRESS = re.compile(r'(?<!\d)(\d{1,3})%')
+CACHE = OrderedDict()
+CACHE_MAX = 4096
+META_CACHE = {}
+ROW_CACHE = {}
+
+def clean(text):
+    s = str(text)
+    if '\x1b' in s:
+        s = ANSI.sub('', s)
+    if '\t' in s:
+        s = s.replace('\t', '    ')
+    s = CTRL_ASCII.sub('', s)
+    if not s.isascii():
+        # 只对去重后的非 ASCII 字符查控制类，避免对百万级正文逐字调用 unicodedata.category
+        bad = {ord(c): None for c in set(s) if ord(c) >= 128 and unicodedata.category(c).startswith('C')}
+        if bad:
+            s = s.translate(bad)
+    return s
+
+@lru_cache(maxsize=1024)
+def width(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1
+
+@lru_cache(maxsize=4096)
+def clip(s, cells):
+    out, count = [], 0
+    for c in clean(s).replace('\n', ' '):
+        w = width(c)
+        if count + w > cells:
+            break
+        out.append(c)
+        count += w
+    return ''.join(out)
+
+def wrap(s, cells):
+    cells = max(1, cells)
+    row, used, result = '', 0, []
+    for c in clean(s):
+        w = width(c)
+        if c == '\n' or used + w > cells:
+            result.append(row)
+            row, used = '', 0
+            if c == '\n':
+                continue
+        row += c
+        used += w
+    result.append(row)
+    return result
+
+def sw(s):
+    return sum(width(c) for c in s)
+
+ELLIPSIS = '…'   # U+2026 东亚宽度“模糊”；终端默认占 1 格，这里显式按 1 格计（width() 同样把模糊宽度当 1）
+
+def fit(s, cells, align='l', ell=True):
+    """按显示宽度裁成恰好 cells 格：过长截断并补“…”，不足补空格。左/右对齐。"""
+    cells = max(0, cells)
+    s = clean(s).replace('\n', ' ')
+    if sw(s) > cells:
+        s = clip(s, cells - 1) + ELLIPSIS if (ell and cells > 0) else clip(s, cells)
+    pad = ' ' * max(0, cells - sw(s))
+    return pad + s if align == 'r' else s + pad
+
+def _stat_sig(path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+def read_file(path, tail=True, max_bytes=262144):
+    """只读至多 max_bytes 字节（默认 256 KiB）；日志取末尾，需求/结论取开头。半行和坏编码均安全。"""
+    try:
+        st = path.stat()
+        key = (str(path), tail, max_bytes)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        hit = CACHE.get(key)
+        if hit is not None and hit[0] == sig:
+            CACHE.move_to_end(key)
+            return hit[1]
+        with path.open('rb') as f:
+            if tail and st.st_size > max_bytes:
+                f.seek(-max_bytes, 2)
+                data = f.read().split(b'\n', 1)[-1]
+                prefix = '（仅显示文件末尾）\n'
+            else:
+                data = f.read(max_bytes)
+                prefix = '（文件过长，需求仅显示开头）\n' if st.st_size > max_bytes else ''
+        text = clean(data.decode('utf-8', 'replace'))
+        value = prefix + text
+        CACHE[key] = (sig, value)
+        CACHE.move_to_end(key)
+        # LRU 淘汰最旧条目，避免任务数增多时整表清空导致 0% 命中率。
+        while len(CACHE) > CACHE_MAX:
+            CACHE.popitem(last=False)
+        return value
+    except OSError:
+        return ''
+
+def read_meta(path):
+    """读取任务 meta.json 并跳过庞大的 baseline 字段，避免 256 KiB 截断与重复解析。"""
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        META_CACHE.pop(key, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = META_CACHE.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    meta = None
+    # 大文件快路径：只读首尾片段，直接裁掉占绝大部分体积的 baseline 块
+    if st.st_size > 65536:
+        try:
+            with path.open('rb') as f:
+                head = f.read(16384).decode('utf-8', 'replace')
+                f.seek(max(0, st.st_size - 8192))
+                tail = f.read(8192).decode('utf-8', 'replace')
+            idx = head.find('\n  "baseline": {')
+            if idx != -1:
+                end = tail.rfind('\n  },')
+                if end != -1:
+                    parsed = json.loads(head[:idx] + tail[end + 5:])
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                else:
+                    end2 = tail.rfind('\n  }\n}')
+                    if end2 != -1:
+                        comma = head.rfind(',', 0, idx)
+                        if comma != -1:
+                            parsed = json.loads(head[:comma] + '\n}')
+                            if isinstance(parsed, dict):
+                                meta = parsed
+        except (OSError, ValueError):
+            meta = None
+    if meta is None:
+        try:
+            parsed = json.loads(path.read_text(encoding='utf-8', errors='replace'))
+            if isinstance(parsed, dict):
+                parsed.pop('baseline', None)
+                meta = parsed
+            else:
+                meta = {}
+        except (OSError, ValueError):
+            meta = {}
+    META_CACHE[key] = (sig, meta)
+    return meta
+
+def get_sessions():
+    fake = os.environ.get('TUTTI_FAKE_LIVE')  # 仅供离屏渲染与测试：指定哪些任务视为在跑
+    if fake is not None:
+        return {'cx-' + n.strip() for n in fake.split(',') if n.strip()}, True
+    try:
+        p = subprocess.run(['tmux', 'list-sessions', '-F', '#{session_name}'],
+                           capture_output=True, text=True, timeout=1)
+        if p.returncode and (any(t in p.stderr.lower() for t in ('permission denied', 'operation not permitted'))
+                             or not any(t in p.stderr.lower() for t in ('no server running', 'no sessions', 'no such file or directory', 'connection refused'))):
+            return set(), False
+        return set(p.stdout.splitlines()), True
+    except (OSError, subprocess.TimeoutExpired):
+        return set(), False
+
+def load_engines():
+    fallback = {'codex': {'glyph': '>_', 'display_name': 'Codex', 'color': 231, 'accent': 114}}
+    try:
+        config = json.loads((BASE / 'engines.json').read_text())
+        if isinstance(config, dict):
+            for key, value in config.items():
+                if isinstance(value, dict):
+                    fallback[key] = value
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+def safe_field(meta, key, default='未知'):
+    v = meta.get(key, default)
+    return clean(v) if isinstance(v, (str, int, float)) else default
+
+def tasks(home=HOME, live=None, known=None):
+    if live is None:
+        live, known = get_sessions()
+    rows = []
+    try:
+        dirs = list(home.iterdir())
+    except OSError:
+        return rows
+    for d in dirs:
+        if d.name.startswith('_') or d.is_symlink() or not d.is_dir():
+            continue
+        meta = dict(read_meta(d / 'meta.json'))
+        rc = read_file(d / 'exit', False).strip()
+        active = 'cx-' + d.name in live
+        ended = (d / 'exit').is_file() and not active
+        running = active or (not known and not ended and bool(meta.get('started')))
+        status = ('在跑' if known else '在跑待核') if running else ('中断' if known and not (d/'exit').exists() else '未结束')
+        if ended:
+            status = '完成' if rc == '0' else ('已停止' if rc == str(STOP_CODE) else '异常(' + (rc or '?') + ')')
+        pct, progress = 0, read_file(d / 'progress.log')
+        for line in progress.splitlines():
+            m = PROGRESS.search(line)
+            if m:
+                pct = max(0, min(100, int(m.group(1))))
+        if ended and rc == '0':
+            pct = 100
+        try:
+            start = datetime.datetime.fromisoformat(str(meta.get('started'))).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            try:
+                start = (d / 'task.md').stat().st_mtime
+            except OSError:
+                start = time.time()
+        try:
+            end = (d / 'exit').stat().st_mtime if ended else time.time()
+            elapsed = max(0, int(end - start))
+        except (OSError, OverflowError, ValueError):
+            elapsed = 0
+        incomplete = not (d / 'task.md').is_file() or not (d / 'meta.json').is_file()
+        rows.append(dict(name=d.name, path=d, meta=meta, status=status, running=running, incomplete=incomplete,
+                         ended=ended, pct=pct, elapsed=elapsed, started=start, progress=progress,
+                         ops=meta.get('sandbox') == 'full' or meta.get('lane') == 'ops' or (active and meta.get('sandbox') not in ('full','workspace')),
+                         ops_unknown=active and meta.get('sandbox') not in ('full','workspace')))
+    return sorted(rows, key=lambda r: (0 if r['running'] else 1 if r.get('queued') else 2,
+                                       r['started'] if r.get('queued') else -r['started'], r['name']))
+
+def archive_task(row, home=HOME, interrupted_ok=True):
+    """移到 _archive/（不是真删）。与派活共用锁；锁内重新核对 tmux，不信屏幕上的旧状态。
+    已结束、已中断（无 exit 且会话不在）、目录不完整都可以移；会话还在的一律拒绝。"""
+    with (home / '_dispatch.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        live, known = get_sessions()
+        if not known:
+            raise ValueError('无法确认 tmux 状态，未移走')
+        d = row['path']
+        if 'cx-' + row['name'] in live:
+            raise ValueError('这件还在运行，不能直接移走（先停止）')
+        if (d / 'queued').is_file():
+            raise ValueError('这件正在排队，不能直接移走（先按 x 取消排队）')
+        if not (d / 'exit').is_file() and not interrupted_ok:
+            raise ValueError('这件还没结束，不能归档')
+        if not d.is_dir() or d.is_symlink():
+            raise ValueError('任务目录已不存在')
+        archive = home / '_archive'
+        if archive.is_symlink():
+            raise ValueError('归档目录不能是符号链接')
+        archive.mkdir(exist_ok=True)
+        dest = archive / row['name']
+        if dest.exists():
+            dest = archive / (row['name'] + '-' + str(time.time_ns()))
+        policy.finish_task(d)
+        d.rename(dest)
+        return dest
+
+
+# 第二版仅增加展示字段，旧任务文件与原有安全动作保持兼容。
+legacy_tasks = tasks
+STEP = re.compile(r'\[(\d+)/(\d+)\]')
+
+_EXEC_IN_RE = re.compile(r' in /[^\n]*$')
+_EXEC_DONE_RE = re.compile(r'(?:succeeded|failed|exited) in |(?:Process exited with code)')
+_IDLE_METER = None
+
+def title_clean(s):
+    s = re.sub(r'(?<!\d)20\d{6}(?!\d)|20\d{2}[-/]\d{2}[-/]\d{2}', '', clean(s))
+    s = re.sub(r'\.(?:md|txt|json|py|js)\b', '', s.replace('`', ''))
+    return s.lstrip('# ').strip(' ·—-')
+
+def short_title(row):
+    fields = row['summary']
+    raw = row['meta'].get('title') or fields.get('简介') or (fields.get('目标') if fields.get('_has_goal') else '') or row['meta'].get('task_title') or read_file(row['path']/'task.md', False).split('\n')[0]
+    value = title_clean(raw)
+    return value[:12]+'…' if len(value)>12 else value or row['name']
+
+def summary(row):
+    brief = read_file(row['path']/'brief.md', False)
+    task = read_file(row['path']/'task.md', False)
+    fields = {}
+    for key in ('简介', '目标', '范围', '不做'):
+        m = re.search(r'^'+key+r'[：:]\s*(.*)$', brief, re.M)
+        if m:
+            fields[key] = m.group(1)
+    steps = []
+    source = brief if brief else task
+    header = r'^步骤[：:]\s*$' if brief else r'^##\s+要做的.*$'
+    match = re.search(header, source, re.M)
+    if match:
+        for line in source[match.end():].splitlines():
+            if re.match(r'^#{1,6}\s', line):
+                break
+            item = re.match(r'^\s*\d+[.、)）]\s*(.+)', line)
+            if item:
+                steps.append(item.group(1))
+    fields['_has_goal'] = '目标' in fields
+    fields.setdefault('目标', title_clean(row['meta'].get('task_title') or task.split('\n')[0]) or '任务目标未记录')
+    return fields, steps
+
+def report_time(row):
+    lines = row['progress'].splitlines()
+    for line in reversed(lines):
+        m = re.match(r'(\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
+        if m:
+            now = datetime.datetime.now()
+            choices = []
+            for year in (now.year-1, now.year, now.year+1):
+                try:
+                    choices.append(datetime.datetime.strptime(str(year)+'-'+m.group(1), '%Y-%m-%d %H:%M:%S').timestamp())
+                except ValueError:
+                    pass
+            if choices:
+                return min(choices, key=lambda t: abs(time.time()-t))
+    try:
+        return (row['path']/'progress.log').stat().st_mtime
+    except OSError:
+        return row['started']
+
+class Meter:
+    """每秒 stat 差值；首次快照不伪造过去一分钟的流量。命令流增量读取。"""
+    def __init__(self):
+        self.size = None
+        self.inode = None
+        self.samples = deque(maxlen=65)
+        self.first = time.time()
+        self.pos = 0
+        self.partial = ''
+        self.exec_next = False
+        self.count = 0
+        self.command = ''
+        self.pending = 0
+        self.thinking = False
+        self.scanning = False
+        self.tool_ids = set()
+        self.active_tools = set()
+        self.mtime = None
+
+    def update(self, path):
+        now = time.time()
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        if self.inode != st.st_ino or (self.size is not None and st.st_size < self.size):
+            self.__init__()
+            self.inode = st.st_ino
+        self.mtime = st.st_mtime
+        delta = max(0, st.st_size-self.size) if self.size is not None else 0
+        sec = int(now)
+        if self.samples and self.samples[-1][0] == sec:
+            self.samples[-1] = (sec, self.samples[-1][1]+delta)
+        else:
+            self.samples.append((sec, delta))
+        self.size = st.st_size
+        if st.st_size > self.pos:
+            try:
+                with path.open('rb') as f:
+                    f.seek(self.pos)
+                    data = f.read(1048576)
+                self.pos += len(data)
+                # 整块先清洗再按行切分，避免逐行高频调用 clean()；未完的一行缓存不重复计数。
+                lines = (self.partial + clean(data.decode('utf-8', 'replace'))).split('\n')
+                self.partial = lines.pop()
+                for line in lines:
+                    line = line.strip()
+                    if line.startswith('{'):
+                        try:
+                            event = json.loads(line)
+                            typ = event.get('type')
+                            blocks = event.get('message', {}).get('content', [])
+                            if typ == 'stream_event':
+                                e = event.get('event', {})
+                                block = e.get('content_block', {})
+                                blocks = [block] if e.get('type') == 'content_block_start' else []
+                                if e.get('delta', {}).get('type') in ('thinking_delta', 'text_delta'):
+                                    self.thinking = not self.pending
+                            for block in blocks:
+                                if block.get('type') == 'tool_use' and block.get('name') == 'Bash':
+                                    ident = block.get('id')
+                                    if ident and ident not in self.tool_ids:
+                                        self.tool_ids.add(ident)
+                                        self.active_tools.add(ident)
+                                        self.command = ''
+                                        self.count += 1
+                                        self.pending += 1
+                                    command = block.get('input', {}).get('command')
+                                    if command:
+                                        self.command = clean(command)
+                                    self.thinking = False
+                                elif block.get('type') == 'tool_result' and block.get('tool_use_id') in self.active_tools:
+                                    self.active_tools.remove(block['tool_use_id'])
+                                    self.pending = max(0, self.pending-1)
+                                elif block.get('type') in ('thinking', 'text'):
+                                    self.thinking = not self.pending
+                            if typ == 'result':
+                                self.pending = 0
+                                self.thinking = False
+                        except (ValueError, TypeError, AttributeError):
+                            pass
+                        continue
+                    if line == 'exec':
+                        self.exec_next = True
+                        self.thinking = False
+                    elif self.exec_next and line:
+                        self.command = _EXEC_IN_RE.sub('', line)
+                        self.count += 1
+                        self.pending += 1
+                        self.exec_next = False
+                    elif _EXEC_DONE_RE.match(line):
+                        self.pending = max(0, self.pending-1)
+                    elif line.startswith('**') or line in ('thinking', 'analysis'):
+                        self.thinking = True
+            except OSError:
+                pass
+        self.scanning = self.pos < st.st_size
+
+    def wave(self, cells):
+        data = dict(self.samples)
+        end = int(time.time())
+        values = [data.get(end-59+i, 0) for i in range(60)]
+        groups = [sum(values[i*60//cells:(i+1)*60//cells]) for i in range(cells)]
+        peak = max(groups) or 1
+        return ''.join('▁▂▃▄▅▆▇█'[min(7, int(v/peak*7))] for v in groups)
+
+METERS = {}
+_IDLE_METER = Meter()
+
+def _build_task_row(d, live, known, now):
+    meta_path = d / 'meta.json'
+    exit_path = d / 'exit'
+    prog_path = d / 'progress.log'
+    brief_path = d / 'brief.md'
+    task_path = d / 'task.md'
+    active = 'cx-' + d.name in live
+    try:
+        exit_st = exit_path.stat()
+        has_exit = stat.S_ISREG(exit_st.st_mode)
+    except OSError:
+        exit_st = None
+        has_exit = False
+    ended = has_exit and not active
+    queued = (not has_exit) and (not active) and (d / 'queued').is_file()
+    key = str(d)
+
+    # 已结束任务走文件签名缓存：文件未变时不重读、不跑正则、不扫描 full.log
+    if ended:
+        sig = (_stat_sig(meta_path), (exit_st.st_mtime_ns, exit_st.st_size, exit_st.st_ino),
+               _stat_sig(prog_path), _stat_sig(brief_path), _stat_sig(task_path))
+        cached = ROW_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            base_row, rts = cached[1]
+            row = dict(base_row)
+            row['age'] = max(0, int(now - rts))
+            row['meter'] = METERS.get(key, _IDLE_METER)
+            return row
+
+    m = dict(read_meta(meta_path))
+    rc = read_file(exit_path, False).strip() if has_exit else ''
+    running = active or (not known and not ended and not queued and bool(m.get('started')))
+    if queued:
+        status = '排队中'
+    else:
+        status = ('在跑' if known else '在跑待核') if running else ('中断' if known and not has_exit else '未结束')
+    if ended:
+        status = '完成' if rc == '0' else ('已停止' if rc == str(STOP_CODE) else '异常(' + (rc or '?') + ')')
+    pct, progress = 0, read_file(prog_path)
+    for line in progress.splitlines():
+        found_pct = PROGRESS.search(line)
+        if found_pct:
+            pct = max(0, min(100, int(found_pct.group(1))))
+    if ended and rc == '0':
+        pct = 100
+    try:
+        start = datetime.datetime.fromisoformat(str(m.get('started'))).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        try:
+            start = task_path.stat().st_mtime
+        except OSError:
+            start = now
+    try:
+        end = exit_st.st_mtime if (ended and exit_st is not None) else now
+        elapsed = max(0, int(end - start))
+    except (OSError, OverflowError, ValueError):
+        elapsed = 0
+    incomplete = not task_path.is_file() or not meta_path.is_file()
+    ops_unknown = active and m.get('sandbox') not in ('full', 'workspace')
+
+    # 只在 meta 缺失字段时才读 full.log 前 4 KiB，绝不每次轮询读取 256 KiB。
+    need_head = (not m.get('engine')
+                 or any(not m.get(k) or m.get(k) == '未知' for k in ('model', 'effort', 'sandbox')))
+    if need_head:
+        head = read_file(d / 'full.log', False, 4096).splitlines()[:20]
+        for k, label in (('model', 'model'), ('effort', 'reasoning effort'), ('sandbox', 'sandbox')):
+            if not m.get(k) or m.get(k) == '未知':
+                prefix = label + ':'
+                for line in head:
+                    if line.startswith(prefix):
+                        m[k] = line[len(prefix):].strip()
+                        break
+        if not m.get('engine'):
+            m['engine'] = 'codex' if any('Codex' in v for v in head) else '未记录'
+    m['sandbox'] = {'danger-full-access': 'full', 'workspace-write': 'workspace', 'read-only': '只读'}.get(m.get('sandbox'), m.get('sandbox', '未记录'))
+    for k in ('model', 'effort', 'tier', 'sandbox'):
+        if not m.get(k) or m.get(k) == '未知':
+            m[k] = '未记录'
+
+    row = dict(name=d.name, path=d, meta=m, status=status, running=running, queued=queued, incomplete=incomplete,
+               ended=ended, pct=pct, elapsed=elapsed, started=start, progress=progress,
+               ops=m['sandbox'] == 'full' or m.get('lane') == 'ops' or ops_unknown,
+               ops_unknown=ops_unknown)
+    row['summary'], row['steps'] = summary(row)
+    matches = STEP.findall(progress)
+    row['step'] = tuple(map(int, matches[-1])) if matches else None
+    rts = report_time(row)
+    row['age'] = max(0, int(now - rts))
+
+    # 只对运行中的任务增量追踪 full.log，避免轮询扫描数百个已结束任务的大日志。
+    if running:
+        meter = METERS.setdefault(key, Meter())
+        meter.update(d / 'full.log')
+        row['meter'] = meter
+    else:
+        row['meter'] = METERS.get(key, _IDLE_METER)
+        if ended:
+            ROW_CACHE[key] = (sig, (dict(row), rts))
+    return row
+
+def tasks(home=HOME, live=None, known=None):
+    if live is None:
+        live, known = get_sessions()
+    now = time.time()
+    rows = []
+    try:
+        entries = list(os.scandir(home))
+    except OSError:
+        return rows
+    keep = set()
+    for entry in entries:
+        name = entry.name
+        if name.startswith('_'):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        d = Path(entry.path)
+        keep.add(entry.path)
+        rows.append(_build_task_row(d, live, known, now))
+    # 清理已归档或删除任务的缓存，防止长期运行内存增长。
+    for cache_dict in (ROW_CACHE, METERS):
+        if len(cache_dict) > len(keep):
+            for k in list(cache_dict):
+                if k not in keep:
+                    cache_dict.pop(k, None)
+    if len(META_CACHE) > len(keep) + 64:
+        keep_meta = {p + '/meta.json' for p in keep}
+        for k in list(META_CACHE):
+            if k not in keep_meta:
+                META_CACHE.pop(k, None)
+    return sorted(rows, key=lambda r: (0 if r['running'] else 1 if r.get('queued') else 2,
+                                       r['started'] if r.get('queued') else -r['started'], r['name']))
+
+# ───────────────────────── 配色与画布（第三版界面） ─────────────────────────
+# 近乎单色：三档灰 + 每个引擎一个强调色；状态色低饱和；full 是唯一醒目的警示块。
+BG_RGB = (39, 44, 58)          # 假定的终端底色（#272c3a），只用来调和渐变
+FG1, FG2, FG3 = 252, 246, 243  # 主 / 次 / 弱
+LINE, TRACK = 238, 239
+PANEL = 59                     # 浮层底色（偏蓝的深灰，见下方重算）
+C_DONE, C_FAIL, C_STOP, C_WARN = 65, 167, 244, 137
+ENGINE_COLOR = {'codex': 108, 'claude': 173, 'kimi': 104, 'glm': 68}
+FULL_BG, FULL_FG = 214, 16
+
+_STEPS = (0, 95, 135, 175, 215, 255)
+
+
+def idx_rgb(i):
+    if i < 16:
+        base = [(0,0,0),(205,49,49),(13,188,121),(229,229,16),(36,114,200),(188,63,188),(17,168,205),(204,204,204),
+                (102,102,102),(241,76,76),(35,209,139),(245,245,67),(59,142,234),(214,112,214),(41,184,219),(255,255,255)]
+        return base[i]
+    if i >= 232:
+        v = 8 + 10 * (i - 232)
+        return (v, v, v)
+    i -= 16
+    return (_STEPS[i // 36], _STEPS[i // 6 % 6], _STEPS[i % 6])
+
+
+def rgb_idx(r, g, b):
+    def near(v):
+        return min(range(6), key=lambda k: abs(_STEPS[k] - v))
+    ci = (near(r), near(g), near(b))
+    cube = 16 + 36 * ci[0] + 6 * ci[1] + ci[2]
+    cr = (_STEPS[ci[0]], _STEPS[ci[1]], _STEPS[ci[2]])
+    gv = max(0, min(23, round(((r + g + b) / 3 - 8) / 10)))
+    gray = 232 + gv
+    gr = idx_rgb(gray)
+    d = lambda p: (p[0]-r)**2 + (p[1]-g)**2 + (p[2]-b)**2
+    return cube if d(cr) <= d(gr) else gray
+
+
+@lru_cache(maxsize=2048)
+def mix_idx(a, b, t):
+    """在 256 色里取 a→b 之间 t 处的色。a/b 可为索引或 RGB。"""
+    ra = a if isinstance(a, tuple) else idx_rgb(a)
+    rb = b if isinstance(b, tuple) else idx_rgb(b)
+    return rgb_idx(*(round(ra[k] + (rb[k] - ra[k]) * t) for k in range(3)))
+
+
+_RAMPS = {}
+
+
+def ramp(accent):
+    """从底色渐亮到强调色的 8 档；accent=None 时为灰阶。"""
+    if accent in _RAMPS:
+        return _RAMPS[accent]
+    if accent is None:
+        out = [mix_idx(BG_RGB, (214, 216, 224), t) for t in (.34, .44, .54, .64, .74, .84, .93, 1.0)]
+    else:
+        out = [mix_idx(BG_RGB, accent, t) for t in (.58, .66, .74, .82, .9, .96, 1.0)]
+        out.append(mix_idx(accent, (255, 255, 255), .38))
+    _RAMPS[accent] = out
+    return out
+
+
+PANEL = rgb_idx(50, 56, 74)
+
+
+# 配色：常态是很淡的绿；正在运行的任务用所属引擎自己的强调色；失败只用一个克制的暖色点一下。
+GREEN_RGB = (138, 172, 140)
+GREEN = rgb_idx(*GREEN_RGB)
+ENGINE_RGB = {'codex': (78, 168, 204), 'claude': (204, 120, 88), 'kimi': (158, 128, 214),
+              'glm': (212, 168, 72), 'deepseek': (98, 124, 232)}
+C_DONE, C_FAIL, C_STOP, C_WARN = GREEN, rgb_idx(200, 90, 96), 244, rgb_idx(196, 140, 84)
+BORDER, HINT_K, HINT_L = 240, 243, 241
+PANEL = None
+
+
+ENGINE_RGB['ultra'] = (222, 178, 96)        # Ultra 不按引擎着色，整条都是金色
+
+
+def rgb_of(engine):
+    return ENGINE_RGB.get(engine, GREEN_RGB)
+
+
+def accent_of(engine):
+    return rgb_idx(*rgb_of(engine))
+
+
+BIT = (1, 8, 2, 16, 4, 32, 64, 128)           # 下标 (y&3)*2+(x&1)
+
+
+# ───────────────────────── 乐谱（瑞士国际主义：骨架先行，少量元素在网格上运动） ─────────────────────────
+# 一件任务一行谱表：五条极淡的线，等宽小节，小节内四拍。音符只落在网格上，每小节 1~4 个。
+# 运动只有三种，都跟同一个呼吸：演奏线（位置＝进度）、整体亮度缓起缓落、换步骤时音符整体上下滑入新调。
+TAU = 2 * math.pi
+ROW_DOTS = 12                  # 一行谱表占 12 点＝3 个字符行；谱线在第 2、4、6、8、10 点，音高台阶 0..8 各占 1 点
+LABEL_W = 9                    # 谱表左侧任务短标签的栏宽
+ENGINE_SHAPE = {'codex': 'sq', 'claude': 'ci', 'kimi': 'sqh', 'glm': 'cih'}   # 实心方、实心圆、空心方、空心圆
+_FULL = [(i, j) for i in range(4) for j in range(4)]
+_CORN = {(0, 0), (3, 0), (0, 3), (3, 3)}
+_RING = [d for d in _FULL if d[0] in (0, 3) or d[1] in (0, 3)]
+SHAPES = {'sq': _FULL, 'sqh': _RING, 'ci': [d for d in _FULL if d not in _CORN],
+          'cih': [d for d in _RING if d not in _CORN]}
+FAKE_STUCK = set()             # 仅供截图
+
+
+class Conductor:
+    """全局节拍：固定 45 拍/分，所有行共用一个呼吸（每小节 4 拍一次）。"""
+    def __init__(self):
+        self.phase = None
+        self.last = None
+
+    def tick(self, now, act=0):
+        if self.phase is None:
+            self.phase, self.last = now * .75, now
+        dt = max(0.0, min(.5, now - self.last))
+        self.last = now
+        self.phase += dt * .75
+
+    @property
+    def breath(self):
+        return .5 - .5 * math.cos(TAU * (self.phase or 0) / 4.0)
+
+    @property
+    def pulse(self):
+        return self.breath
+
+
+def clampi(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+@lru_cache(maxsize=16)
+def lum_lut(accent):
+    target = accent if accent else (225, 227, 235)
+    return tuple(mix_idx(BG_RGB, target, i / 63.0) for i in range(64))
+
+
+class Braille:
+    """lum 直接是“从底色到目标色”的混合比例；acc 为 True 用强调色，否则灰阶。"""
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.W, self.H = cols * 2, rows * 4
+        n = cols * rows
+        self.mask = [0] * n
+        self.lum = [0.0] * n
+        self.acc = [None] * n
+
+    def plot(self, x, y, v=1.0, acc=None):
+        x, y = int(x), int(y)
+        if 0 <= x < self.W and 0 <= y < self.H and v > 0.02:
+            c = (y >> 2) * self.cols + (x >> 1)
+            self.mask[c] |= BIT[((y & 3) << 1) | (x & 1)]
+            if v > self.lum[c]:
+                self.lum[c] = v
+                self.acc[c] = acc
+
+    def line(self, x0, y0, x1, y1, v=1.0, acc=None):
+        n = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        for k in range(n + 1):
+            f = k / float(max(1, n))
+            self.plot(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, v, acc)
+
+
+class Part:
+    """一行谱表的旋律。任务名定种子：8 音的动机、节奏习惯、是否切分都固定；
+    每个小节的音符在第一次轮到它时按当时的输出速率定下疏密，之后不再变。"""
+    def __init__(self, name, engine):
+        seed = sum((i + 1) * ord(c) for i, c in enumerate(name))
+        rng = random.Random(seed)
+        self.seed, self.engine = seed, engine
+        self.motif = [rng.randint(1, 7) for _ in range(8)]
+        self.syn = rng.random() < .55
+        self.measures = {}
+        self.cur = None
+        self.slide_t = None
+
+    def measure(self, m, act, idx):
+        if m in self.measures:
+            return self.measures[m]
+        rng = random.Random(self.seed * 131 + m)
+        n = clampi(1 + int(round(3 * act)), 1, 4)
+        slots = [0, 2, 4, 6]
+        pick = sorted(rng.sample(slots, n))
+        out = []
+        for k, s in enumerate(pick):
+            if self.syn and act > .45 and s + 2 <= 7 and (s + 2) not in pick and rng.random() < .4:
+                s += 1                                   # 切分：晚半拍，且不与后一个相撞
+            s = (s + 2 * idx) % 8                        # 行与行之间错开半小节的整数拍：卡农式追逐
+            p = clampi(self.motif[(m * 3 + k) % 8] + (m * 2) % 5 - 2, 0, 8)
+            out.append((s, p))
+        self.measures[m] = out
+        return out
+
+
+def draw_row(c, part, L, y0, P):
+    """一件任务一条「生命线」：一道缓缓起伏的丝带，进度头是一颗会呼吸的亮点，
+    身后不断飘出细小的火花。起伏幅度随输出活跃度变大；卡住时丝带压平、亮点只剩缓慢的心跳。"""
+    x0, x1 = L['x0'], L['x1']
+    W = max(1.0, x1 - x0)
+    t = P.get('now', 0.0)
+    sc, fin, ts, act, mood = P['scale'], P.get('fin'), P.get('ts', 0), P['act'], P['mood']
+    rgb, br = P['rgb'], P['pulse']
+    seed = (part.seed % 997) / 997.0 * TAU
+    cy = y0 + 6
+    fade = 1.0
+    if fin:
+        fade = 1.0 if ts < 1 else max(.0, 1 - (ts - 1) / 2.5)    # 收尾：丝带慢慢平复成一条线
+    g = sc
+    stuck = mood == 'stuck'
+    amp = {'idle': 5.0, 'stuck': 1.0}.get(mood, 6.0 + 1.5 * min(1.0, act))
+    amp *= (.86 + .14 * br) * fade
+    uh = max(.03, min(1.0, P['pct'] / 100.0))
+    for x in range(int(x0), int(x1) + 1, 3):                       # 底线：极淡的虚线，给丝带一个落脚处
+        c.plot(x, cy, .16 * g)
+    prev = [None, None]
+    for x in range(int(x0), int(x1) + 1):
+        u = (x - x0) / W
+        env = .6 + .4 * math.exp(-(uh - u) * 1.6) if u <= uh else .22 * math.exp(-(u - uh) * 7.0)
+        for k, (ph, w, lv) in enumerate(((0.0, 1.0, 1.0), (1.9, .78, .42))):
+            y = cy + amp * env * w * (.62 * math.sin(TAU * u * 2.6 - t * 1.5 + seed + ph)
+                                        + .38 * math.sin(TAU * u * 6.1 + t * 2.3 + seed * 1.7 + ph))
+            v = (.5 + .5 * env) * lv * g * (.45 + .55 * fade if fin else 1.0)
+            y = clampi(y, y0 + 1.0, y0 + 10.0)
+            if prev[k] is None:
+                c.plot(x, y, v, rgb)
+            else:
+                c.line(x - 1, prev[k], x, y, v, rgb)
+                if k == 0:
+                    c.line(x - 1, prev[k] + 1, x, y + 1, v * .8, rgb)
+            prev[k] = y
+    if fin:
+        if fin == 'done':
+            xe = int(x1)
+            for y in range(y0 + 3, y0 + 10):
+                c.plot(xe, y, .85 * (1 - .5 * fade), rgb)
+        return
+    hx = x0 + W * uh
+    hy = cy + amp * 1.0 * (.62 * math.sin(TAU * uh * 2.6 - t * 1.5 + seed) + .38 * math.sin(TAU * uh * 6.1 + t * 2.3 + seed * 1.7))
+    beat = .5 + .5 * math.sin(t * (1.2 if stuck else 3.2))
+    r = (1.5 + 1.2 * beat) if not stuck else 1.2 + .5 * beat
+    ring = [(1, 0), (0, 1), (-1, 0), (0, -1), (.7, .7), (-.7, .7), (.7, -.7), (-.7, -.7)]
+    for dx, dy in ring:                                             # 光晕：呼吸的一圈
+        c.plot(hx + dx * r, hy + dy * r, (.28 + .25 * beat) * g, rgb)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            c.plot(hx + dx, hy + dy, (1.0 if dx == 0 and dy == 0 else .65) * g, rgb)
+    if stuck:
+        return
+    n = 3 + int(round(5 * min(1.0, act)))                           # 火花：从亮点后方飘起，边飘边散
+    for i in range(n):
+        cyc = t * (.55 + .25 * (i % 3)) + i / float(n)
+        k, age = int(cyc), cyc - int(cyc)
+        rr = random.Random(part.seed * 7919 + i * 131 + k)
+        vy = (rr.random() - .5) * 9
+        vx = 6 + rr.random() * 12
+        x = hx - age * vx
+        y = hy + age * vy + math.sin(age * 5 + i) * .8
+        c.plot(x, y, (1 - age) ** 1.5 * .85 * g, rgb)
+
+
+def draw_row_staff(c, part, L, y0, P):
+    """在 y0 起的 12 点高里画一行谱表。P：pct cur Mn act mood scale fin ts slide idx pulse。"""
+    x0, x1, Mn = L['x0'], L['x1'], P['Mn']
+    mw = (x1 - x0) / float(Mn)
+    sc, fin, ts = P['scale'], P.get('fin'), P.get('ts', 0)
+    rgb = P['rgb']
+    fade = 1.0
+    if fin:
+        fade = 1.0 if ts < 5 else max(.12, 1 - (ts - 5) / 3.0)
+    g = sc * fade
+    for k in range(5):                                     # 谱线：同一种线，极淡
+        yy = y0 + 2 + 2 * k
+        for x in range(int(x0), int(x1) + 1):
+            c.plot(x, yy, .34 * g)
+    for m in range(Mn + 1):                                 # 小节线
+        x = int(round(x0 + m * mw))
+        if m == Mn and fin:
+            continue
+        for y in range(y0 + 2, y0 + 11):
+            c.plot(x, y, .5 * g)
+    for m in range(Mn):                                     # 拍点：小节内四等分
+        for b in range(1, 4):
+            c.plot(int(x0 + (m + b / 4.0) * mw), y0 + 11, .3 * g)
+    px = x0 + (x1 - x0) * P['pct'] / 100.0
+    cur = P['cur']
+    shape = SHAPES[ENGINE_SHAPE.get(part.engine, 'sq')]
+    for m in range(Mn):
+        if m > cur and not fin:
+            break                                           # 未到的小节只有空网格
+        for s, p in part.measure(m, P['act'], P['idx']):
+            x = x0 + (m + s / 8.0) * mw + 3
+            if m < cur or fin:
+                a = .8
+            elif x <= px:
+                a = .8 + .2 * math.exp(-max(0.0, px - x) / (L['W'] * .06))   # 演奏线扫过：亮一下再缓缓暗回
+            else:
+                a = .34
+            hx = int(x) & ~1
+            ty = y0 + 10 - p - 2 + P['slide']
+            for dx, dy in shape:
+                c.plot(hx + dx, ty + dy, a * g, rgb)
+    if fin:
+        xe = int(round(x1))
+        if fin == 'done':                                   # 实心终止：细线加粗线
+            for y in range(y0 + 2, y0 + 11):
+                c.plot(xe, y, .8 * fade, rgb)
+                c.plot(xe + 3, y, .9 * fade, rgb)
+                c.plot(xe + 4, y, .9 * fade, rgb)
+        else:                                               # 空心加一道斜线
+            for y in range(y0 + 2, y0 + 11):
+                c.plot(xe, y, .6 * fade, rgb)
+                c.plot(xe + 4, y, .6 * fade, rgb)
+            if fin == 'fail':
+                c.line(xe - 6, y0 + 11, xe + 10, y0 + 1, .9 * fade, rgb)
+        return
+    stuck = P['mood'] == 'stuck'
+    if stuck:                                               # 卡住：演奏线停住，当前小节出现休止符
+        rx = int(x0 + (cur + .5) * mw)
+        for yy in (y0 + 5, y0 + 6):
+            for xx in range(rx - 3, rx + 3):
+                c.plot(xx, yy, .8 * sc, rgb)
+    pa = (.6 if stuck else .85 + .15 * P['pulse']) * sc
+    for y in range(y0, y0 + 12):
+        c.plot(int(px), y, pa, rgb)
+
+
+# ───────────────────────── 绘制后端：curses 与离屏缓冲 ─────────────────────────
+class BufSurface:
+    """离屏：每格 (字符, 前景, 背景, 粗体)。宽字符占两格，第二格放空串。"""
+    def __init__(self, h, w):
+        self.h, self.w = h, w
+        self.clear()
+
+    def size(self):
+        return self.h, self.w
+
+    def clear(self):
+        self.cells = [[(' ', None, None, False) for _ in range(self.w)] for _ in range(self.h)]
+
+    def put(self, y, x, text, fg=None, bold=False, bg=None, limit=None):
+        if y < 0 or y >= self.h or x >= self.w:
+            return
+        if x < 0:
+            text = ''.join(text)
+            skip = -x
+            out = []
+            for ch in text:
+                if skip > 0:
+                    skip -= width(ch)
+                    continue
+                out.append(ch)
+            text, x = ''.join(out), 0
+        text = clip(text, min(self.w - x, limit if limit is not None else self.w))
+        for ch in text:
+            wd = width(ch)
+            if wd == 0:
+                continue
+            self.cells[y][x] = (ch, fg, bg, bold)
+            if wd == 2 and x + 1 < self.w:
+                self.cells[y][x + 1] = ('', fg, bg, bold)
+            x += wd
+
+    def flush(self):
+        pass
+
+    def snapshot(self):
+        return [list(r) for r in self.cells]
+
+
+class CurSurface:
+    def __init__(self, scr):
+        self.s = scr
+        self.pairs = {}
+        self.rich = curses.COLORS >= 256
+
+    def size(self):
+        return self.s.getmaxyx()
+
+    def clear(self):
+        self.s.erase()
+
+    def _col(self, i):
+        if i is None:
+            return -1
+        if self.rich:
+            return i
+        r, g, b = idx_rgb(i)
+        mx, mn = max(r, g, b), min(r, g, b)
+        if mx - mn < 28:
+            return 7 if mx > 150 else 0 if mx < 70 else 7
+        if r >= g and r >= b:
+            return 3 if g > b + 40 else 1
+        if g >= r and g >= b:
+            return 6 if b > r + 40 else 2
+        return 5 if r > g + 40 else 4
+
+    def attr(self, fg, bg, bold):
+        key = (fg, bg)
+        pid = self.pairs.get(key)
+        if pid is None:
+            pid = len(self.pairs) + 1
+            if pid >= getattr(curses, 'COLOR_PAIRS', 64):
+                pid = 0
+            else:
+                try:
+                    curses.init_pair(pid, self._col(fg), self._col(bg))
+                except curses.error:
+                    pid = 0
+            self.pairs[key] = pid
+        return curses.color_pair(pid) | (curses.A_BOLD if bold else 0)
+
+    def put(self, y, x, text, fg=None, bold=False, bg=None, limit=None):
+        h, w = self.s.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        if x < 0:
+            skip, out = -x, []
+            for ch in text:
+                if skip > 0:
+                    skip -= width(ch)
+                    continue
+                out.append(ch)
+            text, x = ''.join(out), 0
+        lim = min(w - x, limit if limit is not None else w)
+        if len(text) <= lim and text.isprintable() and text.isascii():
+            pass
+        elif len(text) <= lim and all(0x2800 <= ord(ch) < 0x2900 for ch in text):
+            pass
+        else:
+            text = clip(text, lim)
+        if not text:
+            return
+        try:
+            self.s.addstr(y, x, text, self.attr(fg, bg, bold))
+        except curses.error:
+            pass
+
+    def flush(self):
+        self.s.refresh()
+
+
+# ───────────────────────── 离屏导出 HTML / PNG ─────────────────────────
+CELL_W, CELL_H = 9, 20
+
+
+def _hex(i, default):
+    if i is None:
+        return default
+    r, g, b = idx_rgb(i)
+    return '#%02x%02x%02x' % (r, g, b)
+
+
+def cells_to_html(cells, crop=None):
+    y0, y1, x0, x1 = 0, len(cells), 0, len(cells[0])
+    if crop:
+        x0, y0, x1, y1 = crop
+    rows = []
+    for y in range(y0, min(y1, len(cells))):
+        parts, run, style = [], [], None
+        for x in range(x0, min(x1, len(cells[y]))):
+            ch, fg, bg, bold = cells[y][x]
+            if ch == '':
+                continue
+            st = (fg, bg, bold)
+            if st != style and run:
+                parts.append((style, run))
+                run = []
+            style = st
+            run.append((ch, width(ch)))
+        if run:
+            parts.append((style, run))
+        html = []
+        for (fg, bg, bold), chars in parts:
+            css = 'color:%s;' % _hex(fg, '#cfd2dc')
+            ucss = 'background:%s;' % _hex(bg, '') if bg is not None else ''
+            if bold:
+                css += 'font-weight:bold;'
+            inner = ''.join('<u style="width:%dpx;%s">%s</u>' % (CELL_W * wd, ucss, _esc(ch)) for ch, wd in chars)
+            html.append('<s style="%s">%s</s>' % (css, inner))
+        rows.append('<div>%s</div>' % ''.join(html))
+    return '<div class="t">%s</div>' % ''.join(rows)
+
+
+def _esc(ch):
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;'}.get(ch, ch)
+
+
+PAGE = '''<!doctype html><meta charset="utf-8"><style>
+html,body{margin:0;background:#272c3a}
+body{padding:14px 14px}
+.t{font:15px/%dpx Menlo,"SF Mono","DejaVu Sans Mono",monospace;color:#cfd2dc;margin-bottom:%dpx}
+.t div{height:%dpx;white-space:nowrap;overflow:hidden}
+s{text-decoration:none}
+u{display:inline-block;height:%dpx;vertical-align:top;text-decoration:none;text-align:center;overflow:visible;white-space:pre}
+.cap{font:11px Menlo,monospace;color:#6c7286;margin:0 0 4px}
+</style>%s'''
+
+
+def write_page(path, frames, crop=None, captions=None, gap=14):
+    body = ''
+    for i, f in enumerate(frames):
+        cap = ('<div class="cap">%s</div>' % captions[i]) if captions else ''
+        body += cap + cells_to_html(f, crop)
+    open(path, 'w').write(PAGE % (CELL_H, gap, CELL_H, CELL_H, body))
+    h = sum(((crop[3] - crop[1]) if crop else len(f)) * CELL_H + gap + (16 if captions else 0) for f in frames) + 30
+    w = ((crop[2] - crop[0]) if crop else len(frames[0][0])) * CELL_W + 30
+    return w, h
+
+
+CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+
+
+def html_to_png(html, png, size):
+    cmd = [CHROME, '--headless=new', '--disable-gpu', '--hide-scrollbars', '--force-device-scale-factor=' + os.environ.get('TUTTI_SHOT_SCALE', '1'),
+           '--screenshot=' + str(png), '--window-size=%d,%d' % size, 'file://' + str(html)]
+    subprocess.run(cmd, capture_output=True, timeout=60)
+
+
+# ───────────────────────── 界面 ─────────────────────────
+GUT = 10          # 右栏左侧“小标题”栏宽：目标/步骤/状态/最近进度/结论/页签都在这一栏，正文统一从 GUT 起
+PROG_TEXT = 23    # 进度表：时间 8｜空 2｜百分比 4｜空 1｜步骤 7｜空 1｜正文
+SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+STATE_TEXT = {'exec': '执行命令', 'think': '思考中', 'stream': '输出中', 'idle': '静默'}
+
+
+def parse_progress(line):
+    """一行进度 → (时间, 百分比, 步骤, 正文)；缺的列给空串，列位由调用方占位。"""
+    m = re.match(r'\d{2}-\d{2} (\d{2}:\d{2}:\d{2})\s+(.*)$', line.strip())
+    if not m:
+        return ('', '', '', line.strip())
+    tm, rest = m.group(1), m.group(2)
+    pct = step = ''
+    for _ in range(2):
+        a = re.match(r'(\d{1,3})%\s*', rest)
+        if a and not pct:
+            pct, rest = a.group(1) + '%', rest[a.end():]
+            continue
+        b = re.match(r'\[(\d+/\d+)\]\s*', rest)
+        if b and not step:
+            step, rest = '[' + b.group(1) + ']', rest[b.end():]
+    return (tm, pct, step, rest)
+
+
+def fmt_dur(t):
+    t = max(0, int(t))
+    return f'{t // 3600}:{t // 60 % 60:02}:{t % 60:02}' if t >= 3600 else f'{t // 60:02}:{t % 60:02}'
+
+
+def fmt_kb(n):
+    n = n or 0
+    return f'{n / 1048576:.1f} MB' if n >= 1048576 else f'{n / 1024:.0f} KB'
+
+
+UCOL = rgb_idx(222, 178, 96)      # Ultra 专属的金色：调度员、标记、在跑
+UCONF = rgb_idx(176, 122, 204)    # 冲突：紫，和热力色带、失败的红都分得开
+
+
+HEAT = ((64, 96, 184), (52, 150, 160), (214, 186, 84), (232, 120, 64))
+
+
+def heat_rgb(t):
+    """热力图的色带：进度 0→1 对应 冷蓝→青→黄→橙红。"""
+    t = max(0.0, min(1.0, t)) * (len(HEAT) - 1)
+    i = min(len(HEAT) - 2, int(t))
+    return tuple(round(HEAT[i][k] + (HEAT[i + 1][k] - HEAT[i][k]) * (t - i)) for k in range(3))
+
+
+def is_ultra(row):
+    return row['meta'].get('mode') == 'ultra'
+
+
+def status_view(row):
+    """(显示词, 类别)。类别：run queue done fail stop break"""
+    s = row['status']
+    if row['running']:
+        return ('运行中' if s == '在跑' else '待核中'), 'run'
+    if row.get('queued'):
+        return '排队中', 'queue'
+    if s == '完成':
+        return '已完成', 'done'
+    if s == '已停止':
+        return '已停止', 'stop'
+    if row['ended']:
+        return '失败', 'fail'
+    if row.get('incomplete'):
+        return '不完整', 'break'
+    if s == '中断':
+        return '中断', 'break'
+    return '未结束', 'break'
+
+
+def _wordmark():
+    """标题的大字：4 行点阵，每格上下各一个点，用半块字符拼成两行。"""
+    px = ['###.....#...#...#',
+          '.#..#.#.###.###..',
+          '.#..#.#.#...#...#',
+          '.#..###.###.###.#']
+    out = []
+    for r in (0, 2):
+        out.append(''.join(' ▀▄█'[(px[r][c] == '#') + 2 * (px[r + 1][c] == '#')] for c in range(len(px[0]))))
+    return out
+
+
+WORDMARK = _wordmark()
+
+KIND_COLOR = {'done': C_DONE, 'fail': C_FAIL, 'stop': C_STOP, 'break': C_WARN, 'queue': FG2}
+KIND_GLYPH = {'done': '✓', 'fail': '✗', 'stop': '■', 'break': '◌', 'queue': '○'}
+
+
+class UI:
+    def __init__(self, screen=None, surface=None, clock=None):
+        self.s = screen
+        self.clock = clock or time.monotonic
+        self.rows, self.all_rows = [], []
+        self.index = 0
+        self.tab = 0
+        self.offset = 0
+        self.frame = 0
+        self.rc_lines = []
+        self.notice_kind = 'ok'
+        self.cond = Conductor()
+        self.voices = {}
+        self.dur_w = 5
+        self.typing, self.buf, self.cur, self.scroll = False, [], 0, 0
+        self.hist, self.hist_pos, self.draft = [], None, ''
+        self.inbox, self.inbox_pos, self.inbox_hidden, self.inbox_link = [], 0, False, None
+        self.confirm_state = None
+        self.engines = load_engines()
+        self.next_poll = 0
+        self.known = True
+        self.filter = ''
+        self.filter_mode = 1
+        self.fullscreen = False
+        self.help_open = False
+        self.info_open = False
+        self.hit_cards, self.hit_tabs = [], []
+        self.kids, self.ucur, self.uopen, self.hit_cells = {}, {}, {}, []   # Ultra：子任务、热力图焦点、已进入的子任务、方格命中区
+        self.transitions, self.progress_values = {}, {}
+        self.finish_time, self.message_time = {}, {}
+        self.last_selected = None
+        self.list_top = 0
+        self.fx = {}
+        self.fake_state = {}
+        for part in os.environ.get('TUTTI_FAKE_STATE', '').split(','):
+            if '=' in part:
+                k, v = part.split('=', 1)
+                self.fake_state[k.strip()] = v.strip()
+        self.input_prompt = None
+        self.load_history()
+        if screen is not None:
+            self.S = CurSurface(screen)
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            if curses.has_colors():
+                curses.start_color()
+                try:
+                    curses.use_default_colors()
+                except curses.error:
+                    pass
+            try:
+                curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, 'REPORT_MOUSE_POSITION', 0))
+                curses.mouseinterval(0)
+            except curses.error:
+                pass
+            screen.keypad(True)
+            screen.timeout(75)
+        else:
+            self.S = surface
+
+    # ── 数据 ──
+    def short_model(self, row):
+        model = row['meta']['model']
+        engine = row['meta'].get('engine')
+        if model == '未记录' and engine not in ('kimi', 'glm'):
+            return ''
+        if engine in ('kimi', 'glm'):
+            return {'kimi': 'Kimi', 'glm': 'GLM'}[engine]
+        return self.engines.get('model_short_names', {}).get(model, model.rsplit('-', 1)[-1].capitalize())
+
+    def model_name(self, row):
+        return self.engines.get('model_names', {}).get(row['meta']['model'], row['meta']['model'])
+
+    def accent(self, row):
+        return accent_of('ultra' if is_ultra(row) else row['meta'].get('engine')) if row['running'] else GREEN
+
+    def value(self, row):
+        name = row['name']
+        t = self.transitions.get(name)
+        if t:
+            f = min(1, (self.clock() - t[0]) / .65)
+            self.progress_values[name] = t[1] + (t[2] - t[1]) * (1 - (1 - f) ** 3)
+            if f >= 1:
+                self.transitions.pop(name, None)
+        return self.progress_values.get(name, float(row['pct']))
+
+    # ── 活动判别 ──
+    def history(self, row, state):
+        name = row['name']
+        if name in self.fake_state:
+            t = self.clock()
+            lvl = {'exec': 900, 'think': 260, 'stream': 3200, 'idle': 0}.get(state, 300)
+            seed = sum(map(ord, name))
+            out = []
+            for i in range(60):
+                ts = t - 59 + i
+                v = lvl * (.55 + .45 * math.sin(ts * .9 + seed)) * (.6 + .4 * math.sin(ts * 2.3 + i * .4 + seed))
+                if state == 'exec' and int(ts) % 7 < 2:
+                    v *= 2.4
+                out.append(max(0, v))
+            return out
+        data = dict(row['meter'].samples)
+        end = int(time.time())
+        return [data.get(end - 59 + i, 0) for i in range(60)]
+
+    def classify(self, row):
+        name = row['name']
+        if name in self.fake_state:
+            return self.fake_state[name], (150 if self.fake_state[name] == 'idle' else 3)
+        m = row['meter']
+        quiet = max(0, time.time() - m.mtime) if m.mtime else 0
+        if m.scanning:
+            return 'stream', quiet
+        if m.pending and m.command and quiet < 300:
+            return 'exec', quiet
+        if quiet >= 60:
+            return 'idle', quiet
+        if m.thinking:
+            return 'think', quiet
+        return ('stream' if quiet < 15 else 'think'), quiet
+
+    def fx_of(self, name):
+        return self.fx.setdefault(name, {'seed': sum(map(ord, name)) + 1, 'act': 0.0, 'state': None, 'cand': None})
+
+    # ── 基础绘制工具 ──
+    dimmed = False
+
+    def put(self, y, x, text, fg=FG1, bold=False, bg=None, limit=None):
+        if self.dimmed and bg is None:
+            fg = mix_idx(fg, BG_RGB, .62)
+        self.S.put(y, x, text, fg, bold, bg, limit)
+
+    def put_r(self, y, xr, text, fg=FG1, bold=False, bg=None):
+        self.put(y, xr - sw(text), text, fg, bold, bg)
+
+    def fill(self, y, x, h, w, bg):
+        H, W = self.S.size()
+        for j in range(h):
+            self.S.put(y + j, x, ' ' * min(w, W - x), FG1, False, bg)
+
+    @staticmethod
+    def kb(row):
+        return fmt_kb(row['meter'].size)
+
+    def thin_bar(self, y, x, cells, pct, color, live=False, track=TRACK):
+        cells = max(1, cells)
+        fill = max(0.0, min(float(cells), pct * cells / 100.0))
+        whole = int(fill)
+        part = fill - whole
+        if live:
+            self._bar_color = color
+            return self._live_bar(y, x, cells, whole, part, track)
+        if whole:
+            self.put(y, x, '━' * whole, color)
+        pos = whole
+        if whole < cells and part >= .5:
+            self.put(y, x + whole, '╸', color)
+            pos += 1
+        if pos < cells:
+            self.put(y, x + pos, '─' * (cells - pos), track)
+
+    def _live_bar(self, y, x, cells, whole, part, track):
+        """运行中的进度条：克制。单色不动，只有一小束柔光在已完成段上缓缓划过，
+        头部一格随呼吸微亮；没有进度时只有头部一点微光在起点呼吸。"""
+        t = self.clock()
+        color = self._bar_color
+        glint = (t * .55) % 1.7 * max(1, whole) if whole > 3 else -99
+        breath = .5 + .5 * math.sin(t * 2.6)
+        for i in range(max(whole, 1)):
+            if i >= whole and not (whole == 0):
+                break
+            lift = 0.0
+            dd = abs(i - glint)
+            if dd < 2.5:
+                lift = .55 * (1 - dd / 2.5)
+            if i == whole - 1 or whole == 0:
+                lift = max(lift, .25 + .3 * breath)
+            if whole == 0:
+                self.put(y, x, '╸', mix_idx(color, (255, 255, 255), lift), True)
+            else:
+                self.put(y, x + i, '━', mix_idx(color, (255, 255, 255), lift))
+        pos = whole
+        if whole < cells and part >= .5:
+            self.put(y, x + whole, '╸', color)
+            pos += 1
+        if whole == 0:
+            pos = 1
+        if pos < cells:
+            self.put(y, x + pos, '─' * (cells - pos), track)
+
+    # ── 顶栏 / 底栏 ──
+    # ── 左栏 ──
+    def build_list(self):
+        pos, y = {}, 0
+        run = [i for i, r in enumerate(self.rows) if r['running']]
+        que = [i for i, r in enumerate(self.rows) if r.get('queued')]
+        end = [i for i, r in enumerate(self.rows) if not r['running'] and not r.get('queued')]
+        heads = []
+        for label, idxs, rh in (('运行中', run, 3), ('排队中', que, 1), ('已结束', end, 1)):
+            if not idxs:
+                continue
+            if y:
+                y += 1
+            heads.append((y, label, len(idxs)))
+            y += 1
+            for i in idxs:
+                pos[i] = (y, rh)
+                y += rh
+        return pos, heads, y
+
+    # ── 右栏 ──
+    # ── 浮层 ──
+    def draw_info(self, x, w):
+        row = self.rows[self.index] if self.rows else None
+        if not row:
+            return
+        sm = row['summary']
+        lines = []
+        for key in ('目标', '范围', '不做'):
+            lines.append((key, FG3, False))
+            for l in wrap(sm.get(key, '未记录'), w - 12):
+                lines.append((l, FG1 if key == '目标' else FG2, False))
+            lines.append(('', FG3, False))
+        lines.append(('步骤', FG3, False))
+        st = row['step']
+        cur = st[0] if st and 1 <= st[0] <= len(row['steps']) else None
+        done_all = status_view(row)[1] == 'done'
+        for i, s in enumerate(row['steps'], 1):
+            mark, col = ('✓', C_DONE) if done_all or (cur and i < cur) else (('▸', FG1) if cur == i else ('·', FG3))
+            lines.append((f'{mark} {i}  {s}', FG1 if cur == i else FG2, False))
+        if not row['steps']:
+            lines.append(('未记录', FG3, False))
+        lines.append(('', FG3, False))
+        lines.append((f"编号 {row['name']}   开始 {datetime.datetime.fromtimestamp(row['started']).strftime('%m-%d %H:%M')}", FG3, False))
+        self.panel(lines, w, '任务详情')
+
+    # ── 总绘制 ──
+    stage = None
+
+    # ── 输入交互 ──
+    def render_panel_over_base(self, lines, width, title):
+        self.S.clear()
+        h, w = self.S.size()
+        if h < 16 or w < 56:
+            return
+        self.dimmed = True
+        self.draw_base(h, w)
+        self.dimmed = False
+        return self.panel(lines, width, title)
+
+    def draw_modal(self, step, heading, options, choice, warn=False):
+        H, W = self.S.size()
+        pw = min(W - 4, max(44, max([sw(o) for o in options] + [0]) + 12, 52))
+        head = wrap(heading, pw - 8)
+        space = max(1, H - 12 - len(head))
+        start = max(0, choice - space + 1)
+        shown = options[start:start + space]
+        lines = [(l, C_FAIL if warn else FG1, True) for l in head] + [('', FG3, False)]
+        lines += [('', FG3, False) for _ in shown] + [('', FG3, False), ('↑↓ 选择    回车 确认    Esc 取消', FG3, False)]
+        res = self.render_panel_over_base(lines, pw, step)
+        if not res:
+            return
+        y, x, w, h = res
+        oy = y + 3 + len(head) + 1
+        for j, o in enumerate(shown):
+            i = start + j
+            sel = i == choice
+            self.put(oy + j, x + 3, '›' if sel else ' ', C_FAIL if warn and sel else FG1, True, PANEL)
+            self.put(oy + j, x + 5, o, FG1 if sel else FG2, sel, PANEL, limit=w - 8)
+        self.S.flush()
+
+    def modal(self, step, heading, options, warn=False):
+        choice = 0
+        while True:
+            self.draw_modal(step, heading, options, choice, warn)
+            key = self.s.getch()
+            if key in (27, ord('q')):
+                return None
+            if key in (curses.KEY_UP, ord('k')):
+                choice = max(0, choice - 1)
+            if key in (curses.KEY_DOWN, ord('j')):
+                choice = min(len(options) - 1, choice + 1)
+            if key in (10, 13, curses.KEY_ENTER) and options:
+                return choice
+
+    def confirm(self, text, warn=False):
+        return self.modal('确认', text, ['取消', '确认执行'], warn) == 1
+
+    def draw_input(self, step, heading, value, hint):
+        H, W = self.S.size()
+        pw = min(W - 4, 56)
+        lines = [(heading, FG1, True), ('', FG3, False), (value + '▏', FG1, False), ('', FG3, False), (hint, FG3, False)]
+        self.render_panel_over_base(lines, pw, step)
+        self.S.flush()
+
+    def input_text(self, step, heading, hint, validate, maxlen, charset=None, optional=False):
+        value = ''
+        while True:
+            self.draw_input(step, heading, value, hint)
+            try:
+                k = self.s.get_wch()
+            except curses.error:
+                continue
+            if k == '\x1b':
+                return None
+            if k in ('\n', '\r'):
+                if validate(value) or (optional and not value):
+                    return value
+            elif k in ('\x7f', '\b', curses.KEY_BACKSPACE):
+                value = value[:-1]
+            elif isinstance(k, str) and k.isprintable() and len(value) < maxlen and (charset is None or k in charset):
+                value += k
+
+    # ── 动作 ──
+    def attach(self, row):
+        live, known = get_sessions()
+        if not known or 'cx-' + row['name'] not in live:
+            self.notice, self.notice_kind = '无法进入：会话不存在或状态不可核验', 'warn'
+            return
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            print('只读现场：按 Ctrl-b d 返回 Tutti。', flush=True)
+            env = dict(os.environ)
+            env.pop('TMUX', None)
+            p = subprocess.run(['tmux', 'attach-session', '-r', '-t', '=' + ('cx-' + row['name'])], env=env)
+            if p.returncode:
+                self.notice, self.notice_kind = '进入现场失败，tmux 返回码 ' + str(p.returncode), 'err'
+        except OSError as e:
+            self.notice, self.notice_kind = '进入现场失败：' + str(e), 'err'
+        finally:
+            curses.reset_prog_mode()
+            self.s.keypad(True)
+            self.s.timeout(75)
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            self.s.clear()
+        self.poll(True)
+
+    def new_task(self):
+        task_dir = CFG['tasks_dir']
+        paths = sorted(task_dir.glob('*.md'))
+        if not paths:
+            self.notice, self.notice_kind = '没有需求文件：' + str(task_dir), 'warn'
+            return
+        pick = self.modal('新派 · 1/6', '选择需求文件', [p.name for p in paths])
+        if pick is None:
+            return
+        task = paths[pick]
+        engines = ['codex', 'claude', 'kimi', 'glm']
+        pick = self.modal('新派 · 2/6', '选择引擎', [self.engines.get(e, {}).get('display_name', e) + ('' if self.engines.get(e, {}).get('ready') else '（尚未接好）') for e in engines])
+        if pick is None:
+            return
+        engine = engines[pick]
+        if not self.engines.get(engine, {}).get('ready'):
+            self.notice, self.notice_kind = '所选引擎尚未接好，未派出', 'warn'
+            return
+        pick = self.modal('新派 · 3/6', '沙箱；放开仅限需求明确授权', ['workspace：在沙箱内施工', 'full：放开沙箱，必须有明确授权'])
+        if pick is None:
+            return
+        full = pick == 1
+        worktree = False
+        if not full and engine != 'claude':
+            pick = self.modal('新派 · 3/6', '施工目录', ['独立工作树（推荐）', '现有工作目录'])
+            if pick is None:
+                return
+            worktree = pick == 0
+        name = self.input_text('新派 · 4/6', '任务名字', '小写字母、数字、连字符    回车确认    Esc 取消',
+                               lambda v: bool(re.fullmatch(r'[a-z0-9][a-z0-9-]*', v)), 60,
+                               'abcdefghijklmnopqrstuvwxyz0123456789-')
+        if name is None:
+            return
+        title = self.input_text('新派 · 5/6', '中文简介，最多 12 字，可留空', '回车确认    Esc 取消', lambda v: True, 12, None, True)
+        if title is None:
+            return
+        text = f'将需求「{task.name}」交给 {self.engines[engine]["display_name"]}，名为 {name}，' + ('放开沙箱在现有目录执行；请再次核对授权。' if full else '在沙箱中' + ('独立工作树' if worktree else '现有目录') + '执行。')
+        if not self.confirm(('full 放开权限。' if full else '') + text, full):
+            return
+        cmd = [str(BASE / 'tutti'), 'play', name, str(task), '--engine', engine, '--title', title]
+        if full:
+            cmd.append('--full')
+        if worktree:
+            cmd.append('--worktree')
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            self.notice, self.notice_kind = clean((p.stdout + p.stderr).strip()) or '派活没有返回说明', 'ok'
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.notice, self.notice_kind = '派出状态未确认：' + str(e) + '；先核对，勿重复派出', 'err'
+        self.poll(True)
+
+    def poll(self, force=False):
+        if not force and self.clock() < self.next_poll:
+            return False
+        selected = self.rows[self.index]['name'] if self.rows else self.last_selected
+        previous = {r['name']: r for r in self.all_rows}
+        live, self.known = get_sessions()
+        full = tasks(live=live, known=self.known)
+        names = {r['name'] for r in full}
+        self.kids = {}
+        for r in full:
+            par = r['meta'].get('parent')
+            if par and par in names:
+                self.kids.setdefault(par, []).append(r)
+        for v in self.kids.values():
+            v.sort(key=lambda r: (int(r['meta'].get('round') or 0), str(r['meta'].get('slot') or r['name'])))
+        self.all_rows = [r for r in full if r['meta'].get('parent') not in names]
+        now = self.clock()
+        for row in self.all_rows:
+            name = row['name']
+            old = previous.get(name)
+            if old and not old['ended'] and row['ended']:
+                self.finish_time[name] = now
+            if old and old['progress'] != row['progress']:
+                self.message_time[name] = now
+            if name not in self.progress_values:
+                self.progress_values[name] = float(row['pct'])
+            elif old and old['pct'] != row['pct']:
+                self.transitions[name] = (now, self.progress_values[name], row['pct'])
+        running = {r['name'] for r in self.all_rows if r['running']}
+        for k in [k for k in self.voices if k not in running and now - self.finish_time.get(k, -99) > 9]:
+            self.voices.pop(k, None)
+        self.rows = [r for r in self.all_rows if self.filter.casefold() in (r['name'] + ' ' + short_title(r)).casefold() and
+                     (self.filter_mode == 1 or (r['running'] if self.filter_mode == 0 else (not r['running'] and not r.get('queued'))))]
+        self.index = next((i for i, r in enumerate(self.rows) if r['name'] == selected), min(self.index, max(0, len(self.rows) - 1)))
+        self.load_inbox()
+        self.next_poll = now + 1
+        return True
+
+    def activity_for(self, row):
+        """返回 (state, quiet, None, level, fade, ctx)。"""
+        now = self.clock()
+        fx = self.fx_of(row['name'])
+        cand, quiet = self.classify(row)
+        if fx['state'] is None:
+            fx['state'], fx['since'], fx['key'] = cand, -99, (cand,)
+        elif cand != fx['state']:
+            if fx['cand'] != cand:
+                fx['cand'], fx['cand_t'] = cand, now
+            elif now - fx['cand_t'] > 2.0:
+                fx['state'], fx['cand'] = cand, None
+        else:
+            fx['cand'] = None
+        state = fx['state']
+        hist = self.history(row, state)
+        fx['hist'] = hist
+        target = min(1.0, math.log1p(sum(hist[-10:])) / math.log1p(7000))
+        fx['act'] = target if 'init' not in fx else fx['act'] + (target - fx['act']) * .08
+        fx['init'] = True
+        if state == 'idle':
+            fx['act'] *= .5
+        key = (state,)
+        if fx.get('key') != key:
+            fx['key'], fx['since'] = key, now
+        fade = min(1.0, (now - fx['since']) / .9)
+        return state, quiet, None, fx['act'], fade, fx
+
+    def draw_list(self, y, x, w, h):
+        pos, heads, total = self.build_list()
+        self.hit_cards = []
+        self.dur_w = 7 if any(r['elapsed'] >= 3600 for r in self.rows) else 5
+        if self.index in pos:
+            sy, sh = pos[self.index]
+            if self.index == 0 or sy - 1 < self.list_top:
+                self.list_top = max(0, sy - (1 if sy - 1 <= 1 else 0)) if self.index else 0
+            if sy + min(sh, 2) > self.list_top + h:
+                self.list_top = sy + min(sh, 2) - h
+        top = self.list_top
+        need_scroll = total > h
+        card_w = max(16, w - 2) if need_scroll else w
+        for hy, label, n in heads:
+            if 0 <= hy - top < h:
+                self.put(y + hy - top, x + 2, label, FG3)
+                self.put(y + hy - top, x + 2 + sw(label) + 1, str(n), FG3)
+        for i, (ry, rh) in pos.items():
+            yy = y + ry - top
+            lines = 2 if self.rows[i]['running'] else 1
+            if yy < y or yy + lines > y + h:
+                continue
+            self.draw_card(self.rows[i], i == self.index, yy, x, card_w)
+            self.hit_cards.append((yy, yy + lines - 1, x, x + card_w, i))
+        if need_scroll:
+            if top > 0:
+                self.put(y, x + w - 1, '▲', FG3)
+            if top + h < total:
+                self.put(y + h - 1, x + w - 1, '▼', FG3)
+
+    def draw_card(self, row, selected, y, x, w):
+        """栅格（自右向左）：时长列 DW，空格，百分比列 4，空格，引擎列 7（窄屏省略），空格，标题列（余宽）。"""
+        acc = self.accent(row)
+        text, kind = status_view(row)
+        title = short_title(row)
+        model = self.short_model(row)
+        run = row['running']
+        DW, PW = self.dur_w, 4
+        mw = 10 if w >= 40 else 0
+        right = x + w
+        dcol = right - DW
+        pcol = dcol - 1 - PW
+        mcol = pcol - 1 - mw
+        tx = x + 4
+        tw = (mcol if mw else pcol) - 1 - tx
+        if selected:
+            for j in range(2 if run else 1):
+                self.put(y + j, x, '▎', acc)
+        if run:
+            self.put(y, x + 2, '◆' if is_ultra(row) else '●', UCOL if is_ultra(row) else acc)
+            tcol = FG1
+        else:
+            self.put(y, x + 2, KIND_GLYPH[kind], KIND_COLOR[kind])
+            tcol = FG1 if selected else FG3
+        self.put(y, tx, fit(title, tw), tcol, selected)
+        if mw and is_ultra(row):
+            cells = self.ultra_cells(row)
+            self.put(y, mcol, 'ULTRA', UCOL, True)
+            if cells and run:
+                self.put_r(y, right, '%d/%d' % (sum(c['status'] == 'done' for c in cells), len(cells)), FG2)
+        elif mw:
+            self.put(y, mcol, fit(model, mw), FG3)
+        pct = int(row['pct'])
+        if run:
+            if row['ops'] and row['meta'].get('sandbox') == 'full':
+                self.put(y, right - 6, '[full]', FG2)
+            bw = max(4, pcol - 1 - tx)
+            self.thin_bar(y + 1, tx, bw, self.value(row), acc, True)
+            self.put(y + 1, pcol, fit(f'{pct}%', PW, 'r'), FG1, True)
+            self.put(y + 1, dcol, fit(fmt_dur(row['elapsed']), DW, 'r'), FG3)
+        else:
+            shown = f'{pct}%' if (kind == 'done' or pct) else ''
+            self.put(y, pcol, fit(shown, PW, 'r'), FG3)
+            self.put(y, dcol, fit(fmt_dur(row['elapsed']), DW, 'r'), FG3)
+
+    def steps_row(self, row, y, lx, x, w):
+        steps, st = row['steps'], row['step']
+        total = len(steps) if steps else (st[1] if st else 0)
+        if not total:
+            return False
+        self.put(y, lx, '步骤', FG3)
+        cur = st[0] if st and 1 <= st[0] <= total else None
+        text, kind = status_view(row)
+        running = row['running']
+        all_done = kind == 'done'
+        acc = self.accent(row)
+        colr = acc if running else C_DONE
+        gap = 2 if total <= 9 and w > 50 else 1
+        xx = x
+        for i in range(1, total + 1):
+            is_done = all_done or (cur is not None and i < cur)
+            is_cur = cur == i and not all_done
+            if is_done:
+                self.put(y, xx, '●', colr)
+            elif is_cur:
+                if kind == 'fail':
+                    self.put(y, xx, '◉', C_FAIL, True)
+                elif running:
+                    self.put(y, xx, '◉', acc, True)
+                else:
+                    self.put(y, xx, '◉', FG2, True)
+            else:
+                self.put(y, xx, '○', FG3)
+            xx += 1
+            if i < total:
+                lit = is_done
+                self.put(y, xx, '─' * gap, colr if lit else TRACK)
+                xx += gap
+        label = ''
+        if cur:
+            label = f'{cur}/{total}'
+            if steps and cur <= len(steps):
+                label += '  ' + steps[cur - 1]
+        elif all_done:
+            label = f'{total}/{total}'
+        if label:
+            self.put(y, xx + 2, label, FG2, limit=x + w - xx - 2)
+        return True
+
+    # ── Ultra：调度员长条 + 子任务热力图 ──
+    def ultra_cells(self, row):
+        """子任务一览：以监工写的 ultra.json 为准，叠上各子任务目录里的实时进度。"""
+        try:
+            st = json.loads(read_file(row['path'] / 'ultra.json', False) or '{}')
+        except ValueError:
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        live = {r['name']: r for r in self.kids.get(row['name'], [])}
+        cells, seen = [], set()
+        for c in st.get('children') or []:
+            if not isinstance(c, dict) or not c.get('name'):
+                continue
+            seen.add(c['name'])
+            cells.append(dict(name=c['name'], slot=str(c.get('id') or '')[-2:], round=int(c.get('round') or 0), title=c.get('title') or '',
+                              model=c.get('model') or '', status=c.get('status') or 'queued', row=live.get(c['name'])))
+        for name, r in live.items():
+            if name not in seen:
+                m = r['meta']
+                cells.append(dict(name=name, slot=str(m.get('slot') or '')[-2:], round=int(m.get('round') or 0), title=m.get('title') or short_title(r),
+                                  model=m.get('model') or '', status='queued', row=r))
+        for c in cells:
+            r = c['row']
+            if r is None:
+                c['pct'] = 100 if c['status'] == 'done' else 0
+                continue
+            c['pct'] = int(r['pct'])
+            if r['running']:
+                c['status'] = 'running'
+            elif c['status'] in ('queued', 'running') and (r['ended'] or r['pct']):
+                c['status'] = {'done': 'done', 'stop': 'stopped'}.get(status_view(r)[1], 'fail')
+        cells.sort(key=lambda c: (c['round'], c['slot'], c['name']))
+        row['ultra_state'] = st
+        return cells
+
+    def ultra_ctx(self):
+        row = self.rows[self.index] if self.rows else None
+        return row if row and is_ultra(row) else None
+
+    def ultra_key(self, what):
+        row = self.ultra_ctx()
+        if not row:
+            return False
+        name, cells = row['name'], self.ultra_cells(row)
+        if self.uopen.get(name):
+            if what == 'back':
+                self.uopen[name], self.tab, self.offset = None, 0, 0
+                return True
+            return False
+        if not cells or what == 'back':
+            return False
+        cur = max(0, min(len(cells) - 1, self.ucur.get(name, 0)))
+        if what == 'enter':
+            if cells[cur]['row'] is None:
+                self.set_receipt('这个子任务还在排队，没有可看的内容', 'warn')
+            else:
+                self.uopen[name], self.tab, self.offset = cells[cur]['name'], 0, 0
+            return True
+        self.ucur[name] = max(0, min(len(cells) - 1, cur + (1 if what == 'right' else -1)))
+        return True
+
+    def ultra_mouse(self, mx, my, click):
+        row = self.ultra_ctx()
+        if not row or self.uopen.get(row['name']):
+            return
+        for y1, y2, x1, x2, i in self.hit_cells:
+            if y1 <= my <= y2 and x1 <= mx < x2:
+                if click and self.ucur.get(row['name'], 0) == i:
+                    self.ultra_key('enter')
+                self.ucur[row['name']] = i
+
+    def draw_right(self, row, y, x, w, h):
+        self.hit_cells = []
+        if not is_ultra(row):
+            return self.draw_detail(row, y, x, w, h)
+        child = self.uopen.get(row['name'])
+        kid = next((r for r in self.kids.get(row['name'], []) if r['name'] == child), None) if child else None
+        if kid is None:
+            self.uopen[row['name']] = None
+            return self.draw_ultra(row, y, x, w, h)
+        self.put(y, x, ' ULTRA ', 16, True, bg=UCOL)
+        self.put(y, x + 8, fit('‹ ' + short_title(row) + '  ›  第 %s 轮 · %s  %s' % (kid['meta'].get('round', '?'), kid['meta'].get('slot', ''), kid['meta'].get('title') or ''), w - 8), FG2)
+        self.draw_detail(kid, y + 2, x, w, h - 2)
+
+    def draw_ultra(self, row, y, x, w, h):
+        self.hit_tabs = []
+        if h < 14:
+            self.put(y, x, '窗口太矮，请放大', C_FAIL)
+            return
+        now = self.clock()
+        self.cond.tick(now)
+        br = self.cond.breath
+        cells = self.ultra_cells(row)
+        st = row.get('ultra_state') or {}
+        text, kind = status_view(row)
+        state = st.get('state') or ('planning' if row['running'] else 'done')
+        if not row['running'] and state not in ('done', 'failed', 'stopped'):
+            state = {'done': 'done', 'stop': 'stopped'}.get(kind, 'failed')
+        word, scol = {'planning': ('拆解中', UCOL), 'running': ('子任务在跑', UCOL), 'integrating': ('并成果', UCOL), 'reviewing': ('看汇报', UCOL),
+                      'done': ('已完成', C_DONE), 'failed': ('失败', C_FAIL), 'stopped': ('已停止', C_STOP)}.get(state, (text, FG2))
+        R = x + w
+        self.put(y, x, ' ULTRA ', 16, True, bg=UCOL)
+        self.put(y, x + 8, (self.short_model(row) + ' 调度员').strip(), UCOL, True, limit=w - 30)
+        self.put(y, R - 7, fit(fmt_dur(row['elapsed']), 7, 'r'), FG3)
+        self.put(y, R - 7 - 2 - 10, fit(word, 10, 'r'), scol)
+        meta = row['meta']
+        bits = [b for b in (self.model_name(row), meta['effort'], meta['tier'], row['name']) if b and b != '未记录']
+        if meta.get('owner'):
+            bits.append(meta['owner'] + ' 派' + ('，已接手' if read_file(row['path'] / 'taken', False) else ''))
+        self.put(y + 1, x, ' · '.join(bits), FG3, limit=w)
+
+        # 调度员：一条长矩形，里面是任务简称；流动方向跟着状态走（拆解：来回扫；在跑：向右送出；看汇报、并成果：向左收回）
+        by, iw = y + 3, w - 2
+        alive = row['running']
+        edge = mix_idx(UCOL, BG_RGB, .5 - .3 * br) if alive else mix_idx(scol, BG_RGB, .55)
+        self.put(by, x, '╭' + '─' * iw + '╮', edge)
+        self.put(by + 2, x, '╰' + '─' * iw + '╯', edge)
+        self.put(by + 1, x, '│', edge)
+        self.put(by + 1, R - 1, '│', edge)
+        title = '  ' + clip(short_title(row), max(4, iw - 12)) + '  '
+        tx = x + 1 + (iw - sw(title)) // 2
+        for i in range(iw):
+            if not alive:
+                v = 0.0
+            elif state == 'planning':
+                v = max(0.0, 1 - abs(i - (math.sin(now * 1.3) * .5 + .5) * (iw - 1)) / 10)
+            elif state == 'running':
+                v = max(0.0, math.sin(TAU * (i / 14 - now * .55))) ** 3
+            else:
+                v = max(0.0, math.sin(TAU * (i / 14 + now * .55))) ** 3
+            self.put(by + 1, x + 1 + i, '•' if v >= .55 else '·', mix_idx(LINE, UCOL, min(1, .12 + v)))
+        self.put(by + 1, tx, title, FG1 if alive else FG2, True)
+
+        # 统计行
+        n = {k: sum(c['status'] == k for c in cells) for k in ('running', 'done', 'fail', 'conflict', 'queued', 'stopped')}
+        sx = x
+        for label, col in (('第 %s 轮' % (st.get('round') or (max(c['round'] for c in cells) if cells else 1)), FG2), ('共 %d' % len(cells), FG3),
+                           ('完成 %d' % n['done'], C_DONE), ('在跑 %d' % n['running'], UCOL if n['running'] else FG3), ('排队 %d' % n['queued'], FG3),
+                           ('失败 %d' % n['fail'], C_FAIL if n['fail'] else FG3), ('冲突 %d' % n['conflict'], UCONF if n['conflict'] else FG3)):
+            if sx + sw(label) > R:
+                break
+            self.put(by + 4, sx, label, col)
+            sx += sw(label) + 3
+
+        # 热力图：每个子任务一个 4×2 的方格，按轮分组
+        gy, bottom = by + 6, y + h - 7            # 底下留 5 行给预览
+        if not cells:
+            self.put(gy, x, '调度员正在读需求、拆第一轮，子任务派出后会出现在这里。', FG3, limit=w)
+            return
+        cur = self.ucur[row['name']] = max(0, min(len(cells) - 1, self.ucur.get(row['name'], 0)))
+        CW = 6                                    # 方格宽 6 格：序号和百分比都居中，100% 也放得下
+        per = max(1, (w - 5) // (CW + 1))
+        rounds = {}
+        for c in cells:
+            rounds[c['round']] = rounds.get(c['round'], 0) + 1
+        lines = sum(-(-k // per) for k in rounds.values())
+        tall = gy + lines * 3 + (len(rounds) - 1) - 2 <= bottom      # 放得下就用两行高的方格，放不下收成一行高
+        CH, step, gap = (2, 3, 4) if tall else (1, 2, 3)
+        cy, col_i, last_round, hidden = gy, 0, None, 0
+        for i, c in enumerate(cells):
+            if c['round'] != last_round:
+                if last_round is not None:
+                    cy += gap
+                last_round, col_i = c['round'], 0
+                if cy + CH - 1 <= bottom:
+                    self.put(cy, x, 'R%d' % c['round'], FG2, True)
+            elif col_i >= per:
+                cy, col_i = cy + step, 0
+            if cy + CH - 1 > bottom:
+                hidden += 1
+                continue
+            cx = x + 5 + col_i * (CW + 1)
+            col_i += 1
+            s, pct = c['status'], c['pct']
+            if s == 'running':
+                heat = heat_rgb(pct / 100)                                        # 冷蓝 → 青 → 黄 → 橙红
+                bg = mix_idx(heat, (255, 255, 255), .18 * (.5 + .5 * math.sin(TAU * (now * .7 + i * .13))))
+                glyph, fg = ('%d%%' % pct).rjust(CW - 1) + ' ', 16        # 数字与上一行的序号对齐
+            else:
+                bg, glyph, fg = {'done': (mix_idx(C_DONE, BG_RGB, .1), '✓', 16), 'fail': (C_FAIL, '✗', 16), 'conflict': (UCONF, '≠', 16),
+                                 'stopped': (C_STOP, '■', 16)}.get(s, (TRACK, '·', FG3))
+                glyph = '  ' + glyph + '   '
+            focus = i == cur
+            self.put(cy, cx, (c['slot'] or '··').center(CW), fg, focus, bg=bg)
+            if tall:
+                self.put(cy + 1, cx, glyph, fg, False, bg=bg)
+            if focus:
+                self.put(cy + CH, cx, '▀' * CW, 231)
+            self.hit_cells.append((cy, cy + CH - 1, cx, cx + CW, i))
+        if hidden:
+            self.put(bottom + 1, x, '还有 %d 个没显示，放大窗口可见' % hidden, FG3)
+
+        # 预览：焦点方格的标题、型号、进度、最近一句、目标
+        c = cells[cur]
+        r = c['row']
+        py = y + h - 4
+        self.put(py - 1, x, '─' * w, LINE)
+        sword, scol2 = {'running': ('在跑', UCOL), 'done': ('已完成', C_DONE), 'fail': ('失败', C_FAIL), 'conflict': ('并不进，待处理', UCONF),
+                        'stopped': ('已停止', C_STOP)}.get(c['status'], ('排队', FG3))
+        self.put(py, x, fit(c['title'] or c['name'], w - 18), FG1, True)
+        self.put_r(py, R, sword, scol2)
+        bits = ['第 %d 轮 · %s' % (c['round'], c['slot']), self.engines.get('model_short_names', {}).get(c['model'], c['model']), '%d%%' % c['pct']] + ([fmt_dur(r['elapsed'])] if r else [])
+        self.put(py + 1, x, ' · '.join(b for b in bits if b), FG3, limit=w)
+        if r:
+            last = [l for l in r['progress'].splitlines() if l.strip()]
+            self.put(py + 2, x, fit('最近  ' + (re.sub(r'^\S+\s+\S+\s+', '', last[-1]) if last else ''), w), FG2)
+            self.put(py + 3, x, fit('目标  ' + (r['summary'].get('目标') or ''), w), FG3)
+        else:
+            self.put(py + 2, x, '还没开工', FG3)
+
+    def draw_detail(self, row, y, x, w, h):
+        self.hit_tabs = []
+        if h < 10:
+            self.put(y, x, '窗口太矮，请放大', C_FAIL)
+            return
+        acc = self.accent(row)
+        text, kind = status_view(row)
+        scol = acc if kind == 'run' else KIND_COLOR.get(kind, FG2)
+        R = x + w
+        DW, SW = 7, 9
+        gx, gw = x + GUT, w - GUT
+        # 标题行：右侧两列固定（状态 9 格、时长 7 格，右对齐到同一条边）
+        self.put(y, x, (self.short_model(row) + ' Agent').strip(), acc, True, limit=w - DW - SW - 4)
+        self.put(y, R - DW, fit(fmt_dur(row['elapsed']), DW, 'r'), FG3)
+        self.put(y, R - DW - 2 - SW, fit(text, SW, 'r'), scol)
+        # 次信息行
+        meta = row['meta']
+        bits = [self.model_name(row), meta['effort'], meta['tier'], row['name']]
+        bits = [b for b in bits if b and b != '未记录']
+        full = meta.get('sandbox') == 'full'
+        who = row['meta'].get('owner')
+        if who:
+            t = read_file(row['path'] / 'taken', False)
+            bits.append(who + ' 派' + ('，已接手' if t else ''))
+        self.put(y + 1, x, ' · '.join(bits), FG3, limit=w - (7 if full else 0))
+        if full:
+            self.put(y + 1, R - 6, '[full]', FG2)
+        # 进度线：百分比列 4 格，右边缘与上面的时长对齐
+        bw = max(8, w - 5)
+        pc = self.value(row)
+        barcol = acc if kind == 'run' else KIND_COLOR.get(kind, FG2)
+        if kind == 'done':
+            barcol = C_DONE
+        self.thin_bar(y + 3, x, bw, pc, barcol, kind == 'run')
+        self.put(y + 3, R - 4, fit(f"{int(row['pct'])}%", 4, 'r'), FG1, True)
+        yy = y + 5
+        goal = title_clean(row['summary'].get('目标', '')) or '未记录'
+        self.put(yy, x, '目标', FG3)
+        self.put(yy, gx, goal, FG1, limit=gw)
+        yy += 2
+        if self.steps_row(row, yy, x, gx, gw):
+            yy += 2
+        rest = y + h - yy
+        nrun = sum(r['running'] for r in self.all_rows)
+        want = max(1, min(4, nrun)) if row['running'] else 1
+        canvas_h, recent, found = 3, 0, False
+        for R_ in range(want, 0, -1):
+            for rc in (3, 2, 1, 0):
+                if rest - (3 * R_ + 2) - ((rc + 1) if rc else 0) - 2 >= 6:
+                    canvas_h, recent, found = 3 * R_, rc, True
+                    break
+            if found:
+                break
+        stage_rows = self.draw_stage(row, yy, x, gx, gw, canvas_h)
+        yy += stage_rows + 1
+        if recent:
+            self.put(yy, x, '最近进度', FG3)
+            self.draw_recent(row, yy, gx, gw, recent)
+            yy += recent + 1
+        # 页签
+        self.put(yy, x, '页签', FG3)
+        tx = gx
+        for i, label in enumerate(TABS):
+            sel = i == self.tab
+            if sel:
+                self.put(yy, tx, '▪', acc)
+            self.put(yy, tx + 2, label, FG1 if sel else FG3, sel)
+            n = sw(label) + 5
+            self.hit_tabs.append((yy, tx, tx + n - 1, i))
+            tx += n
+        yy += 2
+        self.draw_body(row, yy, gx, gw, y + h - yy)
+
+    def cadence_age(self, row):
+        t = self.finish_time.get(row['name'])
+        if t is None or row['running']:
+            return None
+        age = self.clock() - t
+        return age if age < 8.0 else None
+
+    def draw_stage(self, row, y, lx, x, w, ch_):
+        """画布：运行中是乐谱动效，刚结束 8 秒内是收束；之后是结论摘要。返回占用行数（不含空行）。"""
+        acc = self.accent(row)
+        text, kind = status_view(row)
+        age = self.cadence_age(row)
+        if row['running'] or age is not None:
+            state, quiet = self.paint_canvas(row, y, x, w, ch_)
+            self.stage = (row['name'], y, x, w, ch_)
+            cy = y + ch_
+            self.put(cy, lx, '状态', FG3)
+            if age is not None:
+                msg = {'done': '收束 · 已完成', 'fail': '收束 · 未成功', 'stop': '收束 · 已停止'}[state]
+                self.put(cy, x, msg, KIND_COLOR.get(kind, FG2))
+                return ch_ + 1
+            m = row['meter']
+            head = STATE_TEXT[state]
+            hcol = FG3 if state == 'idle' else FG2
+            if state == 'idle':
+                head = f'{head} {fmt_dur(quiet)}'
+            self.put(cy, x, head, hcol)
+            right = 0
+            if w > 70:
+                info = f"命令 {fit(str(m.count), 3, 'r')}  输出 {fit(self.kb(row), 8, 'r')}  "
+                tail = f"汇报 {fit(fmt_dur(row['age']), 7, 'r')} 前"
+                age_ = row['age']
+                acol = C_FAIL if age_ > 600 else C_WARN if age_ > 300 else FG3
+                self.put_r(cy, x + w, tail, acol)
+                self.put_r(cy, x + w - sw(tail), info, FG3)
+                right = sw(tail) + sw(info) + 2
+            else:
+                tail = f"汇报 {fmt_dur(row['age'])} 前"
+                self.put_r(cy, x + w, tail, FG3)
+                right = sw(tail) + 2
+            if state == 'exec':
+                cmd = re.sub(r'^(?:/bin/)?(?:zsh|bash|sh) -lc\s+', '', clean(m.command).replace('\n', ' ')).strip('"\'')
+                self.put(cy, x + sw(head) + 2, cmd, FG3, limit=max(0, w - sw(head) - 2 - right))
+            return ch_ + 1
+        label, detail, lines, col, hcol = self.ended_block(row, w, max(ch_, 4))
+        self.put(y, lx, label, hcol)
+        yy = y
+        if detail:
+            self.put(yy, x, detail, hcol, limit=w)
+            yy += 1
+        for l in lines:
+            self.put(yy, x, l, col, limit=w)
+            yy += 1
+        return yy - y
+
+    def ended_block(self, row, w, ch_):
+        """返回 (小标题, 说明行, 正文行, 正文色, 小标题色)。"""
+        text, kind = status_view(row)
+        rc = read_file(row['path'] / 'exit', False).strip()
+        label = {'done': '结论', 'fail': '失败', 'stop': '停止', 'break': '中断', 'queue': '排队'}.get(kind, '结论')
+        detail = ''
+        if kind == 'queue':
+            detail = '等待并发槽位，轮到后自动开工（按 x 取消排队）'
+        elif kind == 'fail':
+            detail = '退出码 ' + (rc or '无')
+        elif kind == 'stop':
+            detail = '退出码 ' + (rc or '无') + ' · 手动停止'
+        elif kind == 'break':
+            if row.get('incomplete'):
+                miss = [n for n in ('task.md', 'meta.json') if not (row['path'] / n).is_file()]
+                label = '不全'
+                detail = '任务目录不完整，缺 ' + '、'.join(miss)
+            else:
+                detail = '会话已消失，未留下退出码'
+        room = max(1, ch_ - (1 if detail else 0))
+        lines = []
+        if kind == 'fail':
+            tail = [l.strip() for l in read_file(row['path'] / 'full.log').splitlines() if l.strip() and not l.startswith('-----')]
+            lines = [clip(l, w) for l in tail[-room:]]
+        else:
+            for l in read_file(row['path'] / 'result.md', False).splitlines():
+                if l.strip():
+                    lines.extend(wrap(l.strip(), w - 1)[:2])
+        if not lines and not detail:
+            lines = ['（没有写结论）']
+        hcol = KIND_COLOR.get(kind, FG3) if kind != 'done' else FG3
+        return label, detail, lines[:room], (FG2 if kind in ('done', 'stop') else FG3), hcol
+
+    def draw_recent(self, row, y, x, w, n):
+        items = []
+        for line in reversed(row['progress'].splitlines()):
+            if line.strip():
+                items.append(parse_progress(line))
+            if len(items) >= n:
+                break
+        fresh = self.clock() - self.message_time.get(row['name'], -99) < 2.0
+        for i, it in enumerate(items):
+            col = FG1 if i == 0 else FG2 if i == 1 else FG3
+            tc = FG3 if i < 2 else LINE + 3
+            self.draw_prog_row(y + i, x, w, it, col, tc, fresh and i == 0)
+        if not items:
+            self.put(y, x, '尚无汇报', FG3)
+
+    def draw_prog_row(self, y, x, w, it, col, tc, bold=False, first=True):
+        """时间 8 格｜百分比 4 格右对齐｜步骤 7 格｜正文，列位永远一样（缺值留空占位）。"""
+        if first:
+            self.put(y, x, fit(it[0], 8), tc)
+            self.put(y, x + 10, fit(it[1], 4, 'r'), tc)
+            self.put(y, x + 15, fit(it[2], 7), tc)
+        self.put(y, x + PROG_TEXT, it[3], col, bold, limit=w - PROG_TEXT)
+
+    def draw_body(self, row, y, x, w, h):
+        if h <= 0:
+            return
+        text = row['progress'] if self.tab == 0 else read_file(row['path'] / FILES[self.tab], self.tab == 1)
+        lines = []
+        acc = self.accent(row)
+        bw = max(1, w - 2)
+        if self.tab == 0:
+            for original in reversed(text.splitlines()):
+                it = parse_progress(original)
+                chunks = wrap(it[3], max(1, bw - PROG_TEXT))
+                for j, l in enumerate(chunks):
+                    lines.append(((it if j == 0 else ('', '', '', '')), l, FG2 if len(lines) else FG1, j == 0))
+        else:
+            for original in text.splitlines():
+                col = acc if self.tab == 1 and original.strip() == 'exec' else FG2
+                lines.extend(('', l, col, True) for l in wrap(original, bw))
+        if not lines:
+            lines = [('', ['尚无汇报', '尚无输出', '需求文件缺失', '尚未写结论'][self.tab], FG3, True)]
+        self.offset = min(self.offset, max(0, len(lines) - h))
+        first = max(0, len(lines) - h - self.offset) if self.tab == 1 else self.offset
+        for i, (it, l, col, head) in enumerate(lines[first:first + h]):
+            if self.tab == 0:
+                if it and head:
+                    self.put(y + i, x, fit(it[0], 8), FG3)
+                    self.put(y + i, x + 10, fit(it[1], 4, 'r'), FG3)
+                    self.put(y + i, x + 15, fit(it[2], 7), FG3)
+                self.put(y + i, x + PROG_TEXT, l, col, limit=max(1, bw - PROG_TEXT))
+            else:
+                self.put(y + i, x, l, col, limit=bw)
+        if len(lines) > h:
+            if first > 0:
+                self.put(y, x + w - 1, '▲', FG3)
+            if first + h < len(lines):
+                self.put(y + h - 1, x + w - 1, '▼', FG3)
+
+    def draw_help(self):
+        keys = [('↑ ↓  j k', '选择任务'), ('← →  1 2 3 4', '切换页签：进度 输出 需求 结论'),
+                ('回车', '右栏全屏 / 返回（有待敲命令时：执行它）'), ('v', '任务详情：范围、不做、全部步骤'),
+                (': 或 i', '进入底部输入区，敲命令'), ('Esc', '退出输入 / 清空待敲自己写'),
+                ('/', '按名字过滤'), ('Tab', '切换 运行中 / 全部 / 已结束'),
+                ('Shift+↑ Shift+↓', '翻页（或 Shift+K / Shift+J）；鼠标可点选、滚轮'), ('n', '新派向导'),
+                ('s', '看下一条待敲命令'),
+                ('x', '停止（再按 x 或 y 确认）'), ('X', '停止并移走（再按 X 或 y 确认）'),
+                ('d', '归档已结束 / 移走已中断（再按 d 或 y 确认）'),
+                ('a', '只读进入现场，Ctrl-b d 返回'), ('?  Esc', '关闭本层'), ('q', '退出'),
+                ('', ''),
+                ('命令', 'play 名字 需求文件 [--full] [--title "…"] [--force] [--engine …]'),
+                ('', 'stop 名字    rm 名字（停止并移走）    archive 名字 | archive --all')]
+        pad = lambda k: k + ' ' * (14 - sw(k))
+        lines = [(pad(k) + d, FG2, False) for k, d in keys]
+        y, x, w, h = self.panel(lines, 80, '键位')
+        for j, (k, d) in enumerate(keys):
+            if y + 3 + j < y + h - 1:
+                self.put(y + 3 + j, x + 3, k, FG1, True, PANEL)
+
+    def draw_partial(self):
+        """只重画画布（其余文字每 4 帧或有事件时才整屏重画）。"""
+        st = self.stage
+        if not st or not self.rows or self.help_open or self.info_open or self.input_prompt is not None or self.confirm_state:
+            return False
+        row = self.rows[self.index]
+        if row['name'] != st[0] or not (row['running'] or self.cadence_age(row) is not None):
+            return False
+        self.paint_canvas(row, st[1], st[2], st[3], st[4], clear=True)
+        self.S.flush()
+        return True
+
+    def draw(self):
+        self.stage = None
+        self.S.clear()
+        h, w = self.S.size()
+        self.hit_cards, self.hit_tabs = [], []
+        if h < 18 or w < 56:
+            self.put(1, 2, '窗口太小，请放大到至少 56×18；q 退出', C_FAIL)
+            self.S.flush()
+            return
+        self.dimmed = self.info_open or self.help_open
+        self.draw_base(h, w)
+        self.dimmed = False
+        if self.info_open:
+            self.draw_info(self.right_x + 2, min(76, w - self.right_x - 6))
+        if self.help_open:
+            self.draw_help()
+        self.S.flush()
+
+    def input_filter(self):
+        value = self.filter
+        while True:
+            self.input_prompt = '/ ' + value + '▏'
+            self.draw()
+            try:
+                k = self.s.get_wch()
+            except curses.error:
+                continue
+            if k == '\x1b':
+                break
+            if k in ('\n', '\r'):
+                self.filter = value
+                self.poll(True)
+                self.offset = 0
+                break
+            if k in ('\x7f', '\b', curses.KEY_BACKSPACE):
+                value = value[:-1]
+            elif isinstance(k, str) and k.isprintable() and len(value) < 60:
+                value += k
+        self.input_prompt = None
+
+    @property
+    def notice(self):
+        return self.rc_lines[-1] if self.rc_lines else ''
+
+    @notice.setter
+    def notice(self, text):
+        self.rc_lines = [t for t in str(text).splitlines() if t.strip()][-2:] if text else []
+        self.rc_time = self.clock()
+
+    def set_receipt(self, text, kind='ok'):
+        self.notice = clean(text).strip() or '没有返回说明'
+        self.notice_kind = kind
+
+    def typing_hint(self):
+        text = ''.join(self.buf).lstrip()
+        if text.startswith('tutti '):
+            text = text[6:].lstrip()
+        verb = text.split(' ', 1)[0]
+        return {'play': 'play 名字 需求文件 [--full] [--title "…"] [--force] [--engine …]',
+                'stop': 'stop 名字：结束其 tmux 会话（需再确认）',
+                'rm': 'rm 名字：停止（若在跑）并移走到 _archive/（需再确认）',
+                'archive': 'archive 任务名 | archive --all：把已结束的任务移到 _archive/（需再确认）'}.get(
+            verb, '可用命令：play / stop / rm / archive    Esc 退出输入')
+
+    def hints(self, pend):
+        if self.confirm_state:
+            return [('y', '确认'), (self.confirm_state['label'], '确认'), ('其它键', '取消')]
+        if self.typing:
+            return [('回车', '执行'), ('Esc', '退出'), ('↑↓', '历史'), ('←→', '移动'), ('Home End', '行首尾'), ('Ctrl-U', '清空')]
+        if pend:
+            return [('回车', '执行'), ('s', '下一条'), (':', '改一改再执行'), ('Esc', '清空自己写'), ('?', '帮助'), ('q', '退出')]
+        items = [('?', '帮助'), ('q', '退出'), (':', '命令')]
+        row = self.rows[self.index] if self.rows else None
+        if row:
+            if row['running']:
+                items += [('x', '停止'), ('X', '停止并移走'), ('a', '现场')]
+            elif row.get('queued'):
+                items += [('x', '取消排队'), ('X', '取消并移走')]
+            elif row['ended']:
+                items += [('d', '归档')]
+            else:
+                items += [('d', '移走')]
+        if row and is_ultra(row):
+            items += [('n', '新派'), ('/', '过滤')] + ([('Esc', '回热力图'), ('←→', '页签')] if self.uopen.get(row['name']) else [('←→', '选方格'), ('回车', '进入'), ('v', '详情')])
+        else:
+            items += [('n', '新派'), ('/', '过滤'), ('回车', '全屏'), ('v', '详情')]
+        if self.inbox:
+            items.insert(3, ('s', '待敲'))
+        return items
+
+    def load_inbox(self):
+        d = HOME / '_inbox'
+        items = []
+        try:
+            files = sorted((p for p in d.glob('*.cmd') if p.is_file() and not p.is_symlink()),
+                           key=lambda p: (p.stat().st_mtime, p.name))
+        except OSError:
+            files = []
+        for p in files:
+            lines = read_file(p, False).splitlines()
+            lines = [l for l in lines if not l.startswith('（')]
+            if not lines or not lines[0].strip():
+                continue
+            note = '；'.join(l.strip() for l in lines[1:] if l.strip())
+            items.append((p, lines[0].strip(), note))
+        old = {i[0] for i in self.inbox}
+        if {i[0] for i in items} - old:
+            self.inbox_hidden = False
+        self.inbox = items
+        if self.inbox_pos >= len(items):
+            self.inbox_pos = 0
+        if self.inbox_link is not None and self.inbox_link not in {i[0] for i in items}:
+            self.inbox_link = None
+
+    def pending_inbox(self):
+        if not self.inbox or self.inbox_hidden:
+            return None
+        i = self.inbox_pos % len(self.inbox)
+        return i, self.inbox[i]
+
+    def inbox_done(self, path):
+        if path is None:
+            return
+        try:
+            d = HOME / '_inbox' / 'done'
+            d.mkdir(parents=True, exist_ok=True)
+            dest = d / path.name
+            if dest.exists():
+                dest = d / (path.stem + '-' + str(time.time_ns()) + path.suffix)
+            path.rename(dest)
+        except OSError as e:
+            self.set_receipt('命令已执行，但待敲文件没挪走：' + str(e), 'warn')
+        self.load_inbox()
+
+    def start_typing(self, text=None, link=None):
+        pend = self.pending_inbox()
+        if text is None and pend:
+            text, link = pend[1][1], pend[1][0]
+        self.typing = True
+        self.buf = list(text or '')
+        self.cur = len(self.buf)
+        self.scroll = 0
+        self.hist_pos = None
+        self.inbox_link = link
+
+    def stop_typing(self):
+        self.typing = False
+        self.buf, self.cur, self.scroll = [], 0, 0
+        self.inbox_link = None
+        self.hist_pos = None
+
+    def insert_text(self, text):
+        text = ''.join(c if c not in '\r\n\t' else ' ' for c in text)
+        text = ''.join(c for c in text if not unicodedata.category(c).startswith('C'))
+        self.buf[self.cur:self.cur] = list(text)
+        self.cur += len(text)
+
+    def type_key(self, k):
+        r = self.type_key_(k)
+        if self.typing and not self.buf:
+            self.inbox_link = None         # 清空了就是自己写，不再关联待敲文件
+        return r
+
+    def type_key_(self, k):
+        """输入区的行编辑。k 是 get_wch 的结果：str（字符）或 int（功能键）。返回 True。"""
+        buf = self.buf
+        if isinstance(k, str):
+            o = ord(k)
+            if k == '\x1b':
+                self.stop_typing()
+            elif k in ('\n', '\r'):
+                self.submit()
+            elif o in (127, 8):                      # 退格
+                if self.cur:
+                    del buf[self.cur - 1]
+                    self.cur -= 1
+            elif o == 1:                             # Ctrl-A
+                self.cur = 0
+            elif o == 5:                             # Ctrl-E
+                self.cur = len(buf)
+            elif o == 21:                            # Ctrl-U
+                del buf[:self.cur]
+                self.cur = 0
+            elif o == 11:                            # Ctrl-K
+                del buf[self.cur:]
+            elif o == 23:                            # Ctrl-W
+                j = self.cur
+                while j and buf[j - 1] == ' ':
+                    j -= 1
+                while j and buf[j - 1] != ' ':
+                    j -= 1
+                del buf[j:self.cur]
+                self.cur = j
+            elif o == 4:                             # Ctrl-D
+                if self.cur < len(buf):
+                    del buf[self.cur]
+            elif o == 2:
+                self.cur = max(0, self.cur - 1)
+            elif o == 6:
+                self.cur = min(len(buf), self.cur + 1)
+            elif k.isprintable():
+                self.insert_text(k)
+            return True
+        if k == curses.KEY_LEFT:
+            self.cur = max(0, self.cur - 1)
+        elif k == curses.KEY_RIGHT:
+            self.cur = min(len(buf), self.cur + 1)
+        elif k in (curses.KEY_HOME, curses.KEY_A1):
+            self.cur = 0
+        elif k in (curses.KEY_END, curses.KEY_C1):
+            self.cur = len(buf)
+        elif k in (curses.KEY_BACKSPACE,):
+            if self.cur:
+                del buf[self.cur - 1]
+                self.cur -= 1
+        elif k == curses.KEY_DC:
+            if self.cur < len(buf):
+                del buf[self.cur]
+        elif k in (curses.KEY_UP, curses.KEY_DOWN):
+            self.history_move(-1 if k == curses.KEY_UP else 1)
+        elif k in (curses.KEY_ENTER,):
+            self.submit()
+        elif k == 27:
+            self.stop_typing()
+        return True
+
+    def load_history(self):
+        try:
+            lines = (HOME / '_inbox' / '.history').read_text().splitlines()
+            self.hist = [l for l in lines if l.strip()][-100:]
+        except OSError:
+            self.hist = []
+
+    def save_history(self):
+        try:
+            d = HOME / '_inbox'
+            d.mkdir(exist_ok=True)
+            (d / '.history').write_text('\n'.join(self.hist[-100:]) + '\n')
+        except OSError:
+            pass
+
+    def history_move(self, d):
+        if not self.hist:
+            return
+        if self.hist_pos is None:
+            if d > 0:
+                return
+            self.draft = ''.join(self.buf)
+            self.hist_pos = len(self.hist) - 1
+        else:
+            self.hist_pos += d
+            if self.hist_pos >= len(self.hist):
+                self.hist_pos = None
+                self.buf = list(self.draft)
+                self.cur = len(self.buf)
+                return
+            self.hist_pos = max(0, self.hist_pos)
+        self.buf = list(self.hist[self.hist_pos])
+        self.cur = len(self.buf)
+
+    def read_escape(self):
+        """收到 ESC 后短暂探测：括号粘贴 ESC[200~ … ESC[201~ 整段取回；单独的 ESC 返回 27。"""
+        seq = []
+        self.s.timeout(30)
+        try:
+            while len(seq) < 5:
+                try:
+                    ch = self.s.get_wch()
+                except curses.error:
+                    break
+                seq.append(ch)
+        finally:
+            self.s.timeout(70)
+        if not seq:
+            return 27
+        # Shift+上/下:终端定义里没有这两个键(如 tmux-256color)时 curses 不翻译,原样的转义序列在这里认
+        text = ''.join(c for c in seq if isinstance(c, str))
+        if text in ('[1;2A', '[a', 'O2A'):
+            return curses.KEY_SR
+        if text in ('[1;2B', '[b', 'O2B'):
+            return curses.KEY_SF
+        if ''.join(c for c in seq if isinstance(c, str)) == '[200~':
+            out = []
+            self.s.timeout(300)
+            try:
+                while len(out) < 20000:
+                    try:
+                        ch = self.s.get_wch()
+                    except curses.error:
+                        break
+                    if isinstance(ch, str):
+                        out.append(ch)
+                        if ''.join(out[-6:]) == '\x1b[201~':
+                            del out[-6:]
+                            break
+            finally:
+                self.s.timeout(70)
+            return ('paste', ''.join(out))
+        return -1
+
+    def dispatch(self, k):
+        """所有按键的总入口。返回 False 表示退出。"""
+        if isinstance(k, tuple):
+            if not self.typing:
+                self.start_typing('')
+            self.insert_text(k[1])
+            return True
+        if k == -1 or k == curses.KEY_RESIZE:
+            return True
+        if self.confirm_state:
+            return self.confirm_key(k)
+        if self.typing:
+            return self.type_key(k)
+        if isinstance(k, str):
+            if len(k) != 1 or ord(k) > 127:
+                return True
+            k = ord(k)
+        return self.key(k)
+
+    def submit(self):
+        text = ''.join(self.buf).strip()
+        link = self.inbox_link
+        if not text:
+            self.stop_typing()
+            return
+        if not self.hist or self.hist[-1] != text:
+            self.hist.append(text)
+            del self.hist[:-100]
+            self.save_history()
+        res = self.run_text(text, link)
+        if res == 'err':
+            return                              # 失败：留在输入区，改了再回车
+        self.stop_typing()
+
+    def run_text(self, text, link=None):
+        """执行一行命令。返回 'ok' / 'confirm'（等第二次确认）/ 'err'。"""
+        try:
+            parts = shlex.split(text)
+        except ValueError as e:
+            self.set_receipt('命令没写完整：' + str(e), 'err')
+            return 'err'
+        if parts and parts[0] == 'tutti':
+            parts = parts[1:]
+        if not parts:
+            self.set_receipt('没有命令', 'warn')
+            return 'err'
+        verb, args = parts[0], parts[1:]
+        if verb == 'play':
+            ok = self.cmd_play(args)
+            if ok:
+                self.inbox_done(link)
+            return 'ok' if ok else 'err'
+        if verb in ('stop', 'rm', 'archive'):
+            if verb == 'archive' and args == ['--all']:
+                self.poll(True)
+                targets = [r for r in self.all_rows if not r['running'] and r['ended']]
+                if not targets:
+                    self.set_receipt('没有已结束的任务可归档', 'warn')
+                    return 'err'
+                self.confirm_state = dict(
+                    action='archive_all', name='--all', key='enter', label='回车',
+                    text='批量归档全部 %d 个已结束任务？目录移到 _archive/（只移动，不删文件）。' % len(targets),
+                    link=link,
+                )
+                return 'confirm'
+            if len(args) != 1:
+                self.set_receipt('用法：%s 任务名' % verb + (' 或 archive --all' if verb == 'archive' else ''), 'err')
+                return 'err'
+            name = args[0][3:] if args[0].startswith('cx-') else args[0]
+            self.poll(True)
+            row = next((r for r in self.all_rows if r['name'] == name), None)
+            if row is None:
+                self.set_receipt('找不到任务：' + name, 'err')
+                return 'err'
+            action = {'stop': 'stop', 'rm': 'kill_remove' if (row['running'] or row.get('queued')) else 'remove',
+                      'archive': 'remove'}[verb]
+            if verb == 'archive' and (row['running'] or row.get('queued')):
+                self.set_receipt('这件还在运行或排队，不能归档；先 stop，或用 rm 取消并移走', 'warn')
+                return 'err'
+            if verb == 'stop' and not row['running'] and not row.get('queued'):
+                self.set_receipt(name + ' 没在运行或排队，不用停', 'warn')
+                return 'err'
+            self.ask_confirm(action, row, 'enter', link)
+            return 'confirm'
+        self.set_receipt('只认这几个命令：play / stop / rm / archive（不执行别的）', 'err')
+        return 'err'
+
+    def cmd_play(self, args):
+        if len(args) < 2 or args[0].startswith('-'):
+            self.set_receipt('用法：play 名字 需求文件 [--full] [--title "…"] [--force] [--engine …]', 'err')
+            return False
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', args[0]):
+            self.set_receipt('名字只许小写字母、数字、连字符，首字不能是连字符', 'err')
+            return False
+        args = [os.path.expanduser(a) if a.startswith('~/') else a for a in args]
+        runner = os.environ.get('TUTTI_CXRUN') or str(BASE / 'cx-run')
+        self.set_receipt('派活中……（最多等 30 秒）', 'ok')
+        self.draw()
+        try:
+            p = subprocess.run([runner] + args, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            self.set_receipt('派出状态未确认（超时）；先核对任务列表，勿重复派出', 'err')
+            return False
+        except OSError as e:
+            self.set_receipt('派活没有启动：' + str(e), 'err')
+            return False
+        out = [l.rstrip() for l in clean(p.stdout + '\n' + p.stderr).splitlines() if l.strip()]
+        self.rc_lines = out[-2:] if out else ['（cx-run 没有返回说明）']
+        self.rc_time = self.clock()
+        self.notice_kind = 'ok' if p.returncode == 0 else 'err'
+        self.poll(True)
+        if p.returncode == 0:
+            self.select_task(args[0])
+        return p.returncode == 0
+
+    def select_task(self, name):
+        for attempt in (0, 1):
+            for i, r in enumerate(self.rows):
+                if r['name'] == name:
+                    self.index, self.offset = i, 0
+                    return True
+            self.filter, self.filter_mode = '', 1
+            self.poll(True)
+        return False
+
+    def ask_confirm(self, action, row, key, link=None):
+        name = row['name']
+        is_q = bool(row.get('queued'))
+        text = {
+            'stop': ('取消排队 %s？移出队列并记退出码 200，任务留在列表里。' % name) if is_q else (
+                '停止 %s？将结束其 tmux 会话（cx-%s），记退出码 200，任务留在列表里。' % (name, name)),
+            'archive': '归档 %s？目录移到 _archive/（只移动，不删文件）。' % name,
+            'remove': '移走 %s？它%s，目录移到 _archive/（只移动，不删文件）。' % (
+                name, '没有退出码、会话也不在了（已中断）' if not row['ended'] else '已经结束'),
+            'kill_remove': ('取消排队并移走 %s？移出队列并把目录移到 _archive/。' % name) if is_q else (
+                '停止并移走 %s？先结束其 tmux 会话（cx-%s），再把目录移到 _archive/。' % (name, name)),
+        }[action]
+        label = {'enter': '回车'}.get(key, key)
+        self.confirm_state = dict(action=action, name=name, key=key, label=label, text=text, link=link)
+
+    def confirm_key(self, k):
+        cs = self.confirm_state
+        ch = k if isinstance(k, str) else (chr(k) if isinstance(k, int) and 0 <= k < 256 else '')
+        ok = ch in ('y', 'Y') or (cs['key'] == 'enter' and ch in ('\n', '\r')) or (cs['key'] != 'enter' and ch == cs['key'])
+        self.confirm_state = None
+        if not ok:
+            self.set_receipt('已取消', 'ok')
+            return True
+        self.poll(True)
+        act = cs['action']
+        if act == 'archive_all':
+            targets = [r for r in self.all_rows if not r['running'] and r['ended']]
+            done, errs = 0, 0
+            for r in targets:
+                try:
+                    archive_task(r)
+                    done += 1
+                except (OSError, ValueError):
+                    errs += 1
+            msg = '已批量归档 %d 个已结束任务' % done + (('（%d 个跳过）' % errs) if errs else '')
+            self.set_receipt(msg, 'ok' if done else 'warn')
+            if done:
+                self.inbox_done(cs['link'])
+            self.poll(True)
+            return True
+        row = next((r for r in self.all_rows if r['name'] == cs['name']), None)
+        if row is None:
+            self.set_receipt('任务已经不在列表里了', 'warn')
+            return True
+        try:
+            if act == 'stop':
+                if self.do_stop(row):
+                    self.inbox_done(cs['link'])
+            elif act in ('archive', 'remove'):
+                if row['running']:
+                    self.set_receipt('它又在运行了，没有移走；要先停止', 'warn')
+                else:
+                    dest = archive_task(row)
+                    self.set_receipt('已移走：' + str(dest), 'ok')
+                    self.inbox_done(cs['link'])
+            elif act == 'kill_remove':
+                if (row['running'] or row.get('queued')) and not self.do_stop(row):
+                    return True
+                self.poll(True)
+                row = next((r for r in self.all_rows if r['name'] == cs['name']), row)
+                dest = archive_task(row)
+                self.set_receipt('已停止并移走：' + str(dest), 'ok')
+                self.inbox_done(cs['link'])
+        except (OSError, ValueError) as e:
+            self.set_receipt(str(e), 'warn')
+        self.poll(True)
+        return True
+
+    def do_stop(self, row):
+        try:
+            with (HOME / '_dispatch.lock').open('a+') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                d = row['path']
+                qfile = d / 'queued'
+                live, known = get_sessions()
+                if qfile.is_file() and 'cx-' + row['name'] not in live:
+                    try:
+                        qfile.unlink()
+                    except OSError:
+                        pass
+                    temp = d / ('_exit-' + str(os.getpid()))
+                    temp.write_text(str(STOP_CODE) + '\n')
+                    temp.replace(d / 'exit')
+                    with (d / 'progress.log').open('a') as f:
+                        f.write(time.strftime('%m-%d %H:%M:%S') + '  已手动取消排队，退出码 200\n')
+                    policy.finish_task(d)
+                    self.set_receipt('已取消排队 ' + row['name'] + '，退出码 200', 'ok')
+                else:
+                    if not known or 'cx-' + row['name'] not in live:
+                        self.set_receipt('未停止：无法确认该会话仍在运行', 'warn')
+                        return False
+                    p = subprocess.run(['tmux', 'kill-session', '-t', '=' + ('cx-' + row['name'])], capture_output=True, text=True, timeout=3)
+                    if p.returncode:
+                        self.set_receipt('停止失败：' + p.stderr.strip(), 'err')
+                        return False
+                    temp = d / ('_exit-' + str(os.getpid()))
+                    temp.write_text(str(STOP_CODE) + '\n')
+                    temp.replace(d / 'exit')
+                    with (d / 'progress.log').open('a') as f:
+                        f.write(time.strftime('%m-%d %H:%M:%S') + '  已手动停止，退出码 200\n')
+                    policy.finish_task(d)
+                    self.set_receipt('已停止 ' + row['name'] + '，退出码 200', 'ok')
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.set_receipt('停止操作未确认：' + str(e), 'err')
+            return False
+        self.poll(True)
+        return True
+
+    def key(self, key):
+        if self.info_open:
+            if key in (ord('v'), 27, ord('q')):
+                self.info_open = False
+            return True
+        if self.help_open:
+            if key in (ord('?'), 27, ord('q')):
+                self.help_open = False
+            return True
+        if key == ord('q'):
+            return False
+        if key == ord('?'):
+            self.help_open = True
+            return True
+        if key in (27, curses.KEY_BACKSPACE, 127) and self.ultra_key('back'):
+            return True
+        if key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord('h'), ord('l')) and self.ultra_key('left' if key in (curses.KEY_LEFT, ord('h')) else 'right'):
+            return True
+        if key in (ord(':'), ord('i')):
+            self.start_typing()
+            return True
+        if key == 27:
+            if self.pending_inbox():
+                self.inbox_hidden = True
+                self.start_typing('')
+            return True
+        if key == ord('s'):
+            if self.inbox_hidden:
+                self.inbox_hidden = False
+            elif self.inbox:
+                self.inbox_pos = (self.inbox_pos + 1) % len(self.inbox)
+            return True
+        if key == ord('v'):
+            self.info_open = bool(self.rows)
+            return True
+        if key in (10, 13, curses.KEY_ENTER) and not self.pending_inbox() and self.ultra_key('enter'):
+            return True
+        if key in (10, 13, curses.KEY_ENTER):
+            pend = self.pending_inbox()
+            if pend:
+                p, cmd, note = pend[1]
+                self.run_text(cmd, p)
+            else:
+                self.fullscreen = not self.fullscreen
+            return True
+        if key == ord('/'):
+            self.input_filter()
+            return True
+        if key == 9:
+            self.filter_mode = (self.filter_mode + 1) % 3
+            self.poll(True)
+            self.offset = 0
+            return True
+        if key == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, state = curses.getmouse()
+                if state & getattr(curses, 'BUTTON4_PRESSED', 0):
+                    self.offset = max(0, self.offset + (3 if self.tab == 1 else -3))
+                elif state & getattr(curses, 'BUTTON5_PRESSED', 0) or state & (1 << 21):
+                    self.offset = max(0, self.offset + (-3 if self.tab == 1 else 3))
+                elif state & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    for y1, y2, x1, x2, i in self.hit_cards:
+                        if y1 <= my <= y2 and x1 <= mx < x2:
+                            self.index, self.offset = i, 0
+                    for yy, x1, x2, i in self.hit_tabs:
+                        if my == yy and x1 <= mx < x2:
+                            self.tab, self.offset = i, 0
+                    self.ultra_mouse(mx, my, True)
+                else:
+                    self.ultra_mouse(mx, my, False)
+            except curses.error:
+                pass
+            return True
+        if key in (ord('K'), ord('J')):   # 大写 K/J 也翻页:Shift 加方向键被终端自己占用时的保底
+            key = curses.KEY_SR if key == ord('K') else curses.KEY_SF
+        if key in (curses.KEY_SR, curses.KEY_SF, curses.KEY_PPAGE, curses.KEY_NPAGE):   # Shift+上/下 翻页;PgUp/PgDn 仍可用
+            direction = 1 if key in (curses.KEY_SR, curses.KEY_PPAGE) else -1
+            if self.tab in (0, 2, 3):
+                direction = -direction
+            self.offset = max(0, self.offset + direction * max(1, self.S.size()[0] // 4))
+            return True
+        if key in (curses.KEY_DOWN, ord('j'), curses.KEY_UP, ord('k')):
+            delta = 1 if key in (curses.KEY_DOWN, ord('j')) else -1
+            self.index = max(0, min(len(self.rows) - 1, self.index + delta))
+            self.offset = 0
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord('1'), ord('2'), ord('3'), ord('4')):
+            self.tab = (self.tab + (1 if key == curses.KEY_RIGHT else -1)) % 4 if key in (curses.KEY_LEFT, curses.KEY_RIGHT) else key - ord('1')
+            self.offset = 0
+        elif key == ord('n'):
+            self.new_task()
+        elif self.rows:
+            row = self.rows[self.index]
+            if key == ord('x'):
+                if row['running'] or row.get('queued'):
+                    self.ask_confirm('stop', row, 'x')
+                else:
+                    self.set_receipt(row['name'] + ' 没在运行或排队，不用停', 'warn')
+            elif key == ord('X'):
+                if row['running'] or row.get('queued'):
+                    self.ask_confirm('kill_remove', row, 'X')
+                else:
+                    self.set_receipt(row['name'] + ' 没在运行；要移走请按 d', 'warn')
+            elif key == ord('a'):
+                self.attach(row)
+            elif key == ord('d'):
+                if row['running']:
+                    self.set_receipt('这件还在运行：x 只停止，X 停止并移走', 'warn')
+                elif row.get('queued'):
+                    self.set_receipt('这件正在排队：x 取消排队，X 取消并移走', 'warn')
+                else:
+                    self.ask_confirm('archive' if row['ended'] else 'remove', row, 'd')
+        return True
+
+    def run(self):
+        force = True
+        while True:
+            force = self.poll() or force
+            if force or self.frame % 4 == 0 or not self.draw_partial():
+                self.draw()
+            force = False
+            now = self.clock()
+            sel = self.rows[self.index] if self.rows else None
+            if sel and (sel['running'] or self.cadence_age(sel) is not None):
+                st = self.fx.get(sel['name'], {}).get('state')
+                wait = 150 if (st == 'idle' and sel['running']) else 70
+            elif any(r['running'] for r in self.all_rows):
+                wait = 120
+            else:
+                wait = 500
+            self.s.timeout(wait)
+            try:
+                k = self.s.get_wch()
+            except curses.error:
+                k = -1
+            if k != -1:
+                force = True
+                if k == '\x1b':
+                    k = self.read_escape()
+                if self.dispatch(k) is False:
+                    break
+            self.frame += 1
+
+    def draw_top(self, h, w, single):
+        T = self.top_pad(h)                # 顶栏上方留 T 行；顶栏与内容之间只隔一行
+        running = sum(r['running'] for r in self.all_rows)
+        queued_n = sum(1 for r in self.all_rows if r.get('queued'))
+        ended_n = len(self.all_rows) - running - queued_n
+        big = self.big_title(h, w)         # 窗口够大：标题用两行高的点阵字，其余顶栏文字与它的下沿对齐
+        if big:
+            for j, line in enumerate(WORDMARK):
+                self.put(T + j, 2, line, FG1)
+            T += 1
+        else:
+            self.put(T, 2, 'Tutti', 231, True)
+        sx = 2 + (sw(WORDMARK[0]) if big else 5) + 2
+        if running and queued_n:
+            self.put(T, sx, f'{running} 运行中 · {queued_n} 排队', FG2)
+        elif running:
+            rs = f'{running:>2}' if running < 100 else str(running)
+            self.put(T, sx, rs, FG2)
+            self.put(T, sx + len(rs) + 1, '运行中', FG2)
+        elif queued_n:
+            self.put(T, sx, f'{queued_n} 排队中', FG2)
+        else:
+            self.put(T, sx, '空闲', FG3)
+        names = ['运行中', '全部', '已结束']
+        counts = [running, len(self.all_rows), ended_n]
+        order = [0, 1, 2]
+        if w < 70:
+            order = [self.filter_mode]
+        # 计数宽度随位数自动扩展（至少 2 格），避免超过 99 时被截成 "2…"
+        cw = max(2, max(len(str(c)) for c in counts))
+        PW = 8 + cw                       # 每块：空格 + 名字 6 格（右对齐）+ 空格 + 计数 cw 格（右对齐）
+        x = w - 2 - (PW * len(order) + 2 * (len(order) - 1))
+        x_first = x
+        for i in order:
+            cur = i == self.filter_mode
+            self.put(T, x + 1, fit(names[i], 6, 'r'), FG1 if cur else FG3, cur)
+            self.put(T, x + 8, fit(str(counts[i]), cw, 'r', ell=False), FG2 if cur else FG3)
+            x += PW + 2
+        if self.filter:
+            t = '/' + self.filter
+            self.put(T, x_first - 3 - sw(t), t, FG2)
+        if single and self.rows:
+            self.put(T, sx + 15, f'{self.index + 1}/{len(self.rows)}', FG3)
+
+    def big_title(self, h, w):
+        return 1 if self.top_pad(h) and w >= 70 else 0
+
+    def top_pad(self, h):
+        return 1 if h >= 30 else 0          # 窗口够高才留白，矮窗口不浪费行
+
+    def focus_color(self):
+        row = self.rows[self.index] if self.rows else None
+        return self.accent(row) if row else GREEN
+
+    def draw_bottom(self, h, w):
+        """底部三层，左起点同在 x=2：回执行｜输入框（┌─┐│└┘，一行高）｜键位行。"""
+        L, R = 2, w - 3
+        ry, ty, cy, by, hy = h - 5, h - 4, h - 3, h - 2, h - 1
+        cs = self.confirm_state
+        pend = None if (self.typing or self.input_prompt is not None or cs) else self.pending_inbox()
+        focus = self.typing or self.input_prompt is not None
+        fcol = self.focus_color() if focus else BORDER
+        kinds = {'ok': FG2, 'warn': C_WARN, 'err': C_FAIL}
+        rc = list(self.rc_lines)
+        fresh = bool(rc) and (not pend or self.clock() - getattr(self, 'rc_time', 0) < 8)
+        link_note = ''
+        if self.typing and self.inbox_link is not None:
+            link_note = next((n for p, c, n in self.inbox if p == self.inbox_link), '')
+        if cs:
+            self.put(ry, L, cs['text'] + '  再按 %s 或 y 确认，其它键取消' % cs['label'], FG1, True, limit=w - 4)
+        elif rc and (fresh or self.typing):
+            self.put(ry, L, '  /  '.join(rc[-2:]), kinds.get(self.notice_kind, FG2), limit=w - 4)
+        elif pend:
+            self.put(ry, L, pend[1][2], FG2, limit=w - 4)
+        elif self.typing:
+            self.put(ry, L, link_note or self.typing_hint(), FG3, limit=w - 4)
+        elif not self.known:
+            self.put(ry, L, 'tmux 状态不可核验，文件状态待核', C_WARN)
+        elif self.inbox and self.inbox_hidden:
+            self.put(ry, L, '有 %d 条等你确认（按 s 查看）' % len(self.inbox), FG2)
+        # 框
+        if self.input_prompt is not None:
+            label = '过滤'
+        elif pend:
+            label = '有 %d 条等你确认 · %d/%d' % (len(self.inbox), pend[0] + 1, len(self.inbox))
+        else:
+            label = '命令'
+        lcol = fcol if focus else GREEN if pend else FG3
+        self.put(ty, L, '┌─ ', fcol)
+        self.put(ty, L + 3, label, lcol, bool(focus or pend))
+        x = L + 3 + sw(label) + 1
+        self.put(ty, x - 1, ' ', fcol)
+        self.put(ty, x, '─' * max(0, R - x), fcol)
+        self.put(ty, R, '┐', fcol)
+        self.put(cy, L, '│', fcol)
+        self.put(cy, R, '│', fcol)
+        self.put(by, L, '└' + '─' * (R - L - 1) + '┘', fcol)
+        self.draw_input_box(cy, L, R, pend, focus, fcol)
+        # 键位：最淡
+        x = L
+        for key, lab in self.hints(pend):
+            need = sw(key) + 1 + sw(lab) + 3
+            if x + need > w - 2:
+                break
+            self.put(hy, x, key, HINT_K)
+            self.put(hy, x + sw(key) + 1, lab, HINT_L)
+            x += need
+
+    def draw_input_box(self, y, L, R, pend, focus, fcol):
+        px, tx = L + 2, L + 4
+        avail = R - 1 - tx
+        if self.input_prompt is not None:
+            self.put(y, px, '›', fcol, True)
+            self.put(y, tx, self.input_prompt[2:], FG1, limit=avail)
+            return
+        if self.typing:
+            self.put(y, px, '›', fcol, True)
+            buf, cur = self.buf, self.cur
+            if cur < self.scroll:
+                self.scroll = cur
+            while self.scroll < cur and sw(''.join(buf[self.scroll:cur])) > avail - 3:
+                self.scroll += 1
+            before = ''.join(buf[self.scroll:cur])
+            self.put(y, tx, before, FG1, limit=avail)
+            cx = tx + sw(before)
+            ch = buf[cur] if cur < len(buf) else ' '
+            if cx < tx + avail:
+                self.put(y, cx, ch, 16, False, FG1, limit=2)
+            after = ''.join(buf[cur + 1:])
+            self.put(y, cx + max(1, width(ch)), after, FG1, limit=max(0, tx + avail - cx - 1))
+            return
+        if pend:
+            self.put(y, px, '›', GREEN, True)
+            self.put(y, tx, pend[1][1], FG1, limit=avail)
+            return
+        self.put(y, px, '›', FG3)
+        self.put(y, tx, '按 : 或 i 输入命令，例：play 名字 需求文件 --full --title "简介"', LINE + 4, limit=avail)
+
+    def panel(self, lines, width, title=None):
+        """居中浮层：细线框，无底色块。lines: [(text, fg, bold)] ；返回 (y, x, w, h)。"""
+        H, W = self.S.size()
+        w = min(W - 4, width)
+        h = len(lines) + 4 + (1 if title else 0)
+        h = min(h, H - 2)
+        y, x = max(1, (H - h) // 2), (W - w) // 2
+        self.fill(y, x, h, w, None)
+        self.put(y, x, '┌' + '─' * (w - 2) + '┐', FG3)
+        for j in range(1, h - 1):
+            self.put(y + j, x, '│', FG3)
+            self.put(y + j, x + w - 1, '│', FG3)
+        self.put(y + h - 1, x, '└' + '─' * (w - 2) + '┘', FG3)
+        yy = y + 2
+        if title:
+            self.put(yy - 1, x + 3, title, FG3, False, None)
+            yy += 1
+        for text, fg, bold in lines[:h - 4 - (1 if title else 0)]:
+            self.put(yy, x + 3, text, fg, bold, None, limit=w - 6)
+            yy += 1
+        return y, x, w, h
+
+    def draw_base(self, h, w):
+        single = self.fullscreen or w < 84
+        T = self.top_pad(h)
+        T += self.big_title(h, w)               # 大字标题占两行，顶栏文字落在它的第二行
+        ch = h - 8 - T                          # 内容区 2+T .. h-7；h-5 回执；h-4..h-2 输入框；h-1 键位
+        y0 = 2 + T                              # 顶栏文字在第 T 行，下面隔一行就是内容
+        self.draw_top(h, w, single)
+        self.draw_bottom(h, w)
+        self.right_x = 3
+        if not self.rows:
+            self.put(y0 + 3, 4, '没有符合条件的任务', FG2)
+            self.put(y0 + 5, 4, 'Tab 切换筛选   / 改过滤   n 新派   : 输入命令', FG3)
+            return
+        row = self.rows[self.index]
+        self.last_selected = row['name']
+        if single:
+            self.draw_right(row, y0, 3, w - 6, ch)
+        else:
+            left = min(44, max(32, w * 27 // 100))
+            self.draw_list(y0, 1, left - 2, ch)
+            for yy in range(y0 - 1, h - 6):
+                self.put(yy, left, '│', LINE)
+            self.right_x = left + 3
+            self.draw_right(row, y0, left + 3, w - left - 6, ch)
+
+    def paint_canvas(self, row, y, x, w, ch_, clear=False):
+        """一件一行谱表（最多 4 行，行高固定 3 个字符行）；谱线网格统一淡灰，只有“谁在演奏”带引擎色。"""
+        now = self.clock()
+        R = max(1, ch_ // 3)
+        cols = max(10, min(w - LABEL_W, 96))
+        gx = x + LABEL_W
+        if clear:
+            for r in range(3 * R):
+                self.S.put(y + r, x, ' ' * (LABEL_W + cols), FG1)
+        c = Braille(cols, 3 * R)
+        L = dict(W=c.W, x0=2, x1=c.W - 8)
+        cap = max(1, (L['x1'] - L['x0']) // 16)
+        age = self.cadence_age(row)
+        self.cond.tick(now)
+        br = self.cond.breath
+        if age is not None:
+            ens = [row]
+        else:
+            run = [r for r in self.all_rows if r['running']]
+            ens = run[:R]
+            if row['running'] and all(r['name'] != row['name'] for r in ens):
+                ens = ens[:R - 1] + [row]
+            if not ens:
+                ens = [row]
+        state, quiet = 'idle', 0
+        for i, r in enumerate(ens):
+            lead = r['name'] == row['name']
+            total = len(r['steps']) or (r['step'][1] if r['step'] else 0) or 4
+            Mn = max(1, min(total, cap))
+            st = r['step']
+            pct = self.value(r)
+            cur = (st[0] - 1) if st else int(pct / 100.0 * total)
+            cur = clampi(int(cur * Mn / float(total)), 0, Mn - 1)
+            eng = 'ultra' if is_ultra(r) else r['meta'].get('engine')
+            fin = None
+            ts = 0
+            if age is not None:
+                kind = status_view(row)[1]
+                fin = kind if kind in ('done', 'fail') else 'stop'
+                ts = age
+                cur, pct = Mn - 1, (100.0 if fin == 'done' else float(r['pct']))
+                f = min(1.0, ts / 4.0)
+                rgb = tuple(int(a + (b - a) * f) for a, b in zip(rgb_of(eng), GREEN_RGB))
+                act, mood = .5, 'run'
+                if lead:
+                    state, quiet = fin, 0
+            else:
+                st_, q_, _, act, fd_, _ = self.activity_for(r)
+                stuck = q_ >= 600 or r['age'] >= 900 or r['name'] in FAKE_STUCK
+                mood = 'stuck' if stuck else 'idle' if st_ == 'idle' else 'run'
+                rgb = GREEN_RGB if mood == 'idle' else rgb_of(eng)
+                if lead:
+                    state, quiet = st_, q_
+            part = self.voices.get(r['name'])
+            if part is None:
+                part = self.voices[r['name']] = Part(r['name'], eng)
+            if part.cur is not None and part.cur != cur:
+                part.slide_t = now
+            part.cur = cur
+            slide = 0
+            if part.slide_t is not None:
+                e = min(1.0, (now - part.slide_t) / 1.4)
+                slide = int(round(-3 * (1 - e) ** 3))
+            P = dict(pct=pct, cur=cur, Mn=Mn, act=act, mood=mood, rgb=rgb, fin=fin, ts=ts, slide=slide, idx=i,
+                     scale=(1.0 if lead else .6) * (.78 + .22 * br), pulse=br, now=now)
+            draw_row(c, part, L, i * ROW_DOTS, P)
+            self.put(y + 3 * i + 1, x, fit(short_title(r), LABEL_W - 1), FG1 if lead else FG3, lead)
+        mask, lum, accf = c.mask, c.lum, c.acc
+        for r in range(c.rows):
+            run_c, run_s, run_x = None, [], 0
+            base = r * cols
+            for k in range(cols):
+                m = mask[base + k]
+                if not m:
+                    if run_s:
+                        self.put(y + r, gx + run_x, ''.join(run_s), run_c)
+                        run_s = []
+                    continue
+                i = base + k
+                col = lum_lut(accf[i])[int(min(1.0, lum[i]) * 63)]
+                if run_s and col != run_c:
+                    self.put(y + r, gx + run_x, ''.join(run_s), run_c)
+                    run_s = []
+                if not run_s:
+                    run_x, run_c = k, col
+                run_s.append(chr(0x2800 + m))
+            if run_s:
+                self.put(y + r, gx + run_x, ''.join(run_s), run_c)
+        return state, quiet
+
+
+# ───────────────────────── 离屏渲染（截图通道） ─────────────────────────
+def snapshot_main(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog='cx --snapshot')
+    ap.add_argument('--snapshot', required=True, help='输出目录')
+    ap.add_argument('--size', default='165x40')
+    ap.add_argument('--frames', type=int, default=1)
+    ap.add_argument('--step', type=float, default=.25, help='相邻两帧之间推进的秒数')
+    ap.add_argument('--name', default='shot')
+    ap.add_argument('--select', default='')
+    ap.add_argument('--tab', type=int, default=0)
+    ap.add_argument('--filter-mode', type=int, default=1)
+    ap.add_argument('--view', default='main', help='main|help|info|full|modal|confirm|input')
+    ap.add_argument('--crop', default='', help='x0,y0,x1,y1（格）')
+    ap.add_argument('--png', action='store_true')
+    ap.add_argument('--live', default=None)
+    ap.add_argument('--state', default=None)
+    ap.add_argument('--stuck', default='', help='逗号分隔的任务名：当作卡住')
+    ap.add_argument('--t0', type=float, default=100.0)
+    ap.add_argument('--typing', default=None, help='进入输入状态并预填这段文字')
+    ap.add_argument('--cursor', type=int, default=-1)
+    ap.add_argument('--confirm', default=None, help='x|X|d：弹出底栏二次确认')
+    ap.add_argument('--cadence', default=None, help='秒数：把选中的已结束任务当作 N 秒前刚结束，演收束')
+    ap.add_argument('--receipt', default=None, help='回执文字，可用 | 分两行')
+    ap.add_argument('--kind', default='ok')
+    ap.add_argument('--ultra-focus', type=int, default=-1)
+    ap.add_argument('--ultra-open', default='')
+    ap.add_argument('--drift', type=float, default=0.0, help='连拍时选中任务的进度每帧增加多少个百分点')
+    a = ap.parse_args(argv)
+    if a.live is not None:
+        os.environ['TUTTI_FAKE_LIVE'] = a.live
+    if a.state is not None:
+        os.environ['TUTTI_FAKE_STATE'] = a.state
+    FAKE_STUCK.update(n for n in a.stuck.split(',') if n)
+    w, h = map(int, a.size.split('x'))
+    clk = [a.t0]
+    ui = UI(None, BufSurface(h, w), lambda: clk[0])
+    ui.filter_mode = a.filter_mode
+    ui.tab = a.tab
+    ui.poll(True)
+    if a.select:
+        for i, r in enumerate(ui.rows):
+            if r['name'] == a.select:
+                ui.index = i
+    if a.cadence and ui.rows:
+        ui.finish_time[ui.rows[ui.index]['name']] = clk[0] - float(a.cadence)
+    ui.fullscreen = a.view == 'full'
+    ui.help_open = a.view == 'help'
+    ui.info_open = a.view == 'info'
+    if a.typing is not None:
+        ui.start_typing(a.typing)
+        if a.cursor >= 0:
+            ui.cur = min(a.cursor, len(ui.buf))
+    if a.confirm and ui.rows:
+        row = ui.rows[ui.index]
+        ui.ask_confirm({'x': 'stop', 'X': 'kill_remove', 'd': 'archive' if row['ended'] else 'remove'}[a.confirm], row, a.confirm)
+    if a.receipt:
+        ui.notice = a.receipt.replace('|', '\n')
+        ui.notice_kind = a.kind
+    if ui.rows and a.ultra_focus >= 0:
+        ui.ucur[ui.rows[ui.index]['name']] = a.ultra_focus
+    if ui.rows and a.ultra_open:
+        ui.uopen[ui.rows[ui.index]['name']] = a.ultra_open
+    frames = []
+    for n in range(a.frames):
+        clk[0] += a.step if n else 0
+        ui.frame = n
+        ui.poll(True)
+        if a.drift and ui.rows:
+            nm = ui.rows[ui.index]['name']
+            ui.progress_values[nm] = ui.progress_values.get(nm, 0) + (a.drift if n else 0)
+        if a.view == 'modal':
+            ui.S.clear(); ui.draw_modal('新派 · 2/6', '选择引擎', ['Codex', 'Claude', 'Kimi（尚未接好）', 'GLM（尚未接好）'], 1)
+        else:
+            ui.draw()
+        frames.append(ui.S.snapshot())
+    out = Path(a.snapshot).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    crop = tuple(map(int, a.crop.split(','))) if a.crop else None
+    caps = [f'{a.name} · 帧 {i}' for i in range(len(frames))] if len(frames) > 1 else None
+    html = out / (a.name + '.html')
+    size = write_page(html, frames, crop, caps)
+    if a.png:
+        html_to_png(html, out / (a.name + '.png'), size)
+        print(out / (a.name + '.png'))
+    else:
+        print(html)
+    return 0
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--snapshot':
+        return snapshot_main(sys.argv[1:])
+    locale.setlocale(locale.LC_ALL, '')
+    os.environ.setdefault('ESCDELAY', '25')
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print('Tutti 需要交互终端；列表可用 see-progress。', file=sys.stderr)
+        return 1
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    original = termios.tcgetattr(sys.stdin.fileno())
+    try:
+        sys.stdout.write('\x1b[?2004h')          # 括号粘贴：整段粘贴作为一次输入，不会误触快捷键
+        sys.stdout.flush()
+        curses.wrapper(lambda s: UI(s).run())
+    except KeyboardInterrupt:
+        pass
+    except curses.error as e:
+        print('终端初始化失败：' + str(e), file=sys.stderr)
+        return 1
+    finally:
+        sys.stdout.write('\x1b[?2004l')
+        sys.stdout.flush()
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, original)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

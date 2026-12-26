@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""Tutti 宿主机桥接服务（零网络、纯共享文件夹 VirtioFS 文件信箱）。
+
+设计目标：
+1. 虚拟机与宿主机完全不走网络/SSH/端口，只通过共享目录交换结构化任务工单与脱敏结果。
+2. 宿主机端严格白名单校验：仅开放 Gemini 文稿道与 Codex 独立工作树代码道，禁用 --full / --force / merge / claude 引擎。
+3. 双向去标识化与敏感文件拦截：回传给虚拟机的内容彻底剥离宿主机用户名、宿主机路径、宿主机主机名与脏工作区清单；
+   入站稿件拦截密钥、凭据、数据库与路径穿越/符号链接。
+4. 零第三方依赖，仅用 Python 3.9+ 标准库。
+"""
+import argparse
+import datetime as dt
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+import uuid
+import tutti_config
+
+CFG = tutti_config.load()
+PROTOCOL_VERSION = 1
+BASE_BIN = CFG['base']
+DEFAULT_CX_HOME = CFG['home']
+DEFAULT_WORK = CFG['work']
+DEFAULT_TREES = CFG['trees']
+DEFAULT_BRIDGE_DIR = CFG['bridge_dir']
+
+VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
+VALID_REQ_ID_RE = re.compile(r'^req-[0-9a-f]{8,64}$')
+ALLOWED_ACTIONS = ('play', 'stop', 'ping')
+ALLOWED_ENGINES = ('gemini', 'codex')
+ALLOWED_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+ALLOWED_KINDS = ('fix', 'feature', 'mock', 'data', 'hotfix')
+ULTRA_LIMITS_MAX = {'max_children': 16, 'max_rounds': 6, 'max_total': 60}
+
+MAX_TASK_BYTES = 512 * 1024          # 需求正文上限 512 KiB
+MAX_STAGED_FILES = 20                # 单次最多附带 20 个稿件
+MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024   # 单文件上限 10 MiB
+MAX_TOTAL_STAGED_BYTES = 32 * 1024 * 1024  # 全部稿件总计上限 32 MiB
+MAX_PATCH_BYTES = 2 * 1024 * 1024    # 回传 patch.diff 上限 2 MiB
+MAX_LOG_BYTES = 512 * 1024           # 回传文本日志/结论上限 512 KiB
+REPLY_TTL_SECONDS = 24 * 3600        # 回执保留 24 小时
+STALE_TMP_SECONDS = 600              # 残留 .tmp 目录 10 分钟后清理
+
+# 宿主机任务目录里属于系统内部的元数据/脚本文件，不作为产出稿件回传给虚拟机
+INTERNAL_TASK_FILES = {
+    'meta.json', 'lint.json', 'injection.md', 'prompt.md', 'runner.zsh',
+    'full.log', 'lifecycle.log', 'progress.log', 'brief.md', 'result.md',
+    'task.md', 'exit', 'taken', 'commit-msg.md', 'commit-files.txt',
+    'commit.err', 'merge.json', 'merge-check.json', 'merge-check.log',
+    'merge-check.pid', 'merge-check-launch.log', 'merge-check-result.md',
+    'supervisor.pid', 'supervisor.lock', 'ultra.json', 'stop.request',
+    'session-id', 'lifecycle-id', 'result-astra.md', '.vm-origin.json', 'queued',
+}
+INTERNAL_TASK_DIRS = {'plan', 'reports'}
+
+# 敏感文件名/扩展名黑名单（虚拟机入站与宿主机出站双重拦截）
+BLOCKED_FILENAME_EXACT = {
+    '.env', 'known_hosts', 'authorized_keys', 'id_rsa', 'id_ed25519',
+    'id_ecdsa', 'id_dsa', 'wepc-node.yaml', 'credentials.json',
+}
+BLOCKED_FILENAME_PATTERNS = (
+    re.compile(r'(?i)(^|\.)env(\.|$)'),
+    re.compile(r'(?i)\.(pem|key|p12|pfx|jks|kdbx|keychain|keychain-db|mobileprovision|sqlite|sqlite3|db|db-wal|db-shm)$'),
+    re.compile(r'(?i)(^|[_.-])(id_rsa|id_ed25519|id_ecdsa|id_dsa|private[_-]?key|secret|password|passwd|credential|cookies?|2fa|totp)([_.-]|$)'),
+    re.compile(r'(登录信息|私钥|口令|验证码密钥)'),
+)
+BLOCKED_CONTENT_PATTERNS = (
+    re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'),
+    re.compile(r'-----BEGIN OPENSSH PRIVATE KEY-----'),
+)
+TEXT_EXTENSIONS = {
+    '.md', '.txt', '.json', '.yaml', '.yml', '.csv', '.tsv', '.html', '.htm',
+    '.css', '.js', '.ts', '.jsx', '.tsx', '.py', '.sh', '.zsh', '.sql', '.xml',
+    '.svg', '.diff', '.patch', '.log', '.toml', '.ini', '.conf',
+}
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def atomic_write_bytes(path: Path, data: bytes, fsync: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.tmp-' + path.name + '-' + uuid.uuid4().hex[:10])
+    try:
+        with tmp.open('xb') as f:
+            f.write(data)
+            if fsync:
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_text(path: Path, text: str, fsync: bool = True) -> None:
+    atomic_write_bytes(path, text.encode('utf-8'), fsync=fsync)
+
+
+def atomic_write_json(path: Path, obj: Any, fsync: bool = True) -> None:
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2) + '\n', fsync=fsync)
+
+
+def read_json_safe(path: Path, default: Any = None) -> Any:
+    try:
+        return json.loads(path.read_text(encoding='utf-8', errors='replace'))
+    except (OSError, ValueError):
+        return default
+
+
+def read_meta_slim(path: Path) -> Dict[str, Any]:
+    """快速读取任务 meta.json 并跳过超大 baseline 块；异常时回退完整解析。"""
+    try:
+        sz = path.stat().st_size
+    except OSError:
+        return {}
+    if sz > 65536:
+        try:
+            with path.open('rb') as f:
+                head = f.read(16384).decode('utf-8', 'replace')
+                f.seek(max(0, sz - 8192))
+                tail = f.read(8192).decode('utf-8', 'replace')
+            idx = head.find('\n  "baseline": {')
+            if idx != -1:
+                end = tail.rfind('\n  },')
+                if end != -1:
+                    parsed = json.loads(head[:idx] + tail[end + 5:])
+                    if isinstance(parsed, dict):
+                        return parsed
+                else:
+                    end2 = tail.rfind('\n  }\n}')
+                    if end2 != -1:
+                        comma = head.rfind(',', 0, idx)
+                        if comma != -1:
+                            parsed = json.loads(head[:comma] + '\n}')
+                            if isinstance(parsed, dict):
+                                return parsed
+        except (OSError, ValueError):
+            pass
+    parsed = read_json_safe(path, {})
+    if isinstance(parsed, dict):
+        parsed.pop('baseline', None)
+        return parsed
+    return {}
+
+
+def read_tail_text(path: Path, max_bytes: int = MAX_LOG_BYTES) -> str:
+    try:
+        sz = path.stat().st_size
+        with path.open('rb') as f:
+            if sz > max_bytes:
+                f.seek(-max_bytes, 2)
+                data = f.read().split(b'\n', 1)[-1]
+            else:
+                data = f.read()
+        return data.decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+
+
+def is_symlink_path(path: Path) -> bool:
+    try:
+        st = os.lstat(str(path))
+        return stat.S_ISLNK(st.st_mode)
+    except OSError:
+        return False
+
+
+def validate_safe_filename(name: str) -> str:
+    if not isinstance(name, str) or not name or len(name) > 180:
+        raise ValueError('文件名不合法或过长')
+    if name in ('.', '..') or name.startswith('.'):
+        raise ValueError('不允许隐藏文件或相对路径名：' + name)
+    if '/' in name or '\\' in name or '\x00' in name:
+        raise ValueError('稿件只允许单层文件名，禁止路径分隔符：' + name)
+    if any(ord(ch) < 32 for ch in name):
+        raise ValueError('文件名含非法控制字符')
+    if name in INTERNAL_TASK_FILES:
+        raise ValueError('文件名与任务台内部文件冲突：' + name)
+    low = name.lower()
+    if low in BLOCKED_FILENAME_EXACT or any(p.search(name) for p in BLOCKED_FILENAME_PATTERNS):
+        raise ValueError('敏感文件名被风控策略拦截：' + name)
+    return name
+
+
+def check_content_safe(path: Path) -> None:
+    """拦截明显私钥等敏感内容，避免误将机密文件送入外发模型。"""
+    try:
+        head = path.read_bytes()[:65536]
+    except OSError as e:
+        raise ValueError('无法读取文件：' + path.name) from e
+    if b'\x00' in head:
+        return  # 二进制图片等不做文本私钥匹配
+    text = head.decode('utf-8', errors='ignore')
+    for pat in BLOCKED_CONTENT_PATTERNS:
+        if pat.search(text):
+            raise ValueError('文件内容包含私钥特征，已拒绝传输：' + path.name)
+
+
+class Sanitizer:
+    """宿主机 → 虚拟机单向去标识化：剥离宿主机用户名、路径、主机名与局域网 IP。"""
+
+    def __init__(self, cx_home: Path, work: Path, bridge_dir: Path,
+                 host_user: Optional[str] = None, host_home: Optional[Path] = None,
+                 host_name: Optional[str] = None):
+        self.cx_home = cx_home.resolve()
+        self.work = work.resolve()
+        self.bridge_dir = bridge_dir.resolve()
+        self.host_user = host_user or getpass.getuser()
+        self.host_home = (host_home or Path.home()).resolve()
+        raw_node = host_name or os.uname().nodename
+        self.host_names = sorted({raw_node, raw_node.split('.')[0]}, key=len, reverse=True)
+        self.host_names = [h for h in self.host_names if h and len(h) >= 3]
+
+        # 替换顺序：越具体的路径越靠前（大小写不敏感，覆盖 APFS 大小写混写）
+        self.path_pairs: List[Tuple[re.Pattern, str]] = []
+        raw_pairs = [
+            (str(self.cx_home), '<tutti-tasks>'),
+            (str(self.work), '<host-repo>'),
+            (str(self.bridge_dir), '<tutti-bus>'),
+            (str(DEFAULT_TREES), '<host-worktrees>'),
+            (str(CFG['bus']), '<tutti-bus-local>'),
+            (str(self.host_home / '.local/bin'), '<host-bin>'),
+            (str(self.host_home), '<host-home>'),
+            ('/Users/' + self.host_user, '<host-home>'),
+            ('/home/' + self.host_user, '<host-home>'),
+        ]
+        seen_src: Set[str] = set()
+        for src, dst in raw_pairs:
+            key = src.lower()
+            if src and key not in seen_src:
+                seen_src.add(key)
+                self.path_pairs.append((re.compile(re.escape(src), re.IGNORECASE), dst))
+
+        # 仅替换明显的账号@主机、~用户、/Users/用户 形态，避免误伤业务代码里的正常英文标识
+        self.user_at_re = (
+            re.compile(r'(?<![A-Za-z0-9_])' + re.escape(self.host_user) + r'@[A-Za-z0-9._-]+', re.IGNORECASE)
+            if self.host_user else None
+        )
+        self.tilde_user_re = (
+            re.compile(r'~' + re.escape(self.host_user) + r'(?![A-Za-z0-9_])', re.IGNORECASE)
+            if self.host_user else None
+        )
+        self.host_res = [
+            re.compile(r'(?<![A-Za-z0-9_-])' + re.escape(h) + r'(?![A-Za-z0-9_-])', re.IGNORECASE)
+            for h in self.host_names
+        ]
+        # 宿主机局域网 RFC1918 / CGNAT IP 脱敏
+        self.lan_ip_re = re.compile(r'\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b')
+
+    def artifact_text(self, s: str) -> str:
+        """用于产出文稿与 patch.diff：只剥离宿主机绝对路径与主机名，不破坏代码标识符。"""
+        if not s:
+            return s
+        out = s
+        for pat, repl in self.path_pairs:
+            out = pat.sub(repl, out)
+        if self.user_at_re:
+            out = self.user_at_re.sub('<host-user>@<host>', out)
+        if self.tilde_user_re:
+            out = self.tilde_user_re.sub('<host-home>', out)
+        for pat in self.host_res:
+            out = pat.sub('<host>', out)
+        return out
+
+    def text(self, s: str) -> str:
+        """用于工单回执、进度日志、状态元信息：在 artifact_text 基础上再脱敏局域网 IP。"""
+        if not s:
+            return s
+        out = self.artifact_text(s)
+        out = self.lan_ip_re.sub('<lan-ip>', out)
+        return out
+
+
+class TuttiBridge:
+    def __init__(
+        self,
+        bridge_dir: Path = DEFAULT_BRIDGE_DIR,
+        cx_home: Path = DEFAULT_CX_HOME,
+        work: Path = DEFAULT_WORK,
+        base_bin: Path = BASE_BIN,
+        poll_interval: float = 0.5,
+    ):
+        self.bridge_dir = bridge_dir.expanduser().resolve()
+        self.cx_home = cx_home.expanduser().resolve()
+        self.work = work.expanduser().resolve()
+        self.base_bin = base_bin.expanduser().resolve()
+        self.poll_interval = poll_interval
+
+        self.inbox_dir = self.bridge_dir / 'inbox'
+        self.replies_dir = self.bridge_dir / 'replies'
+        self.tasks_dir = self.bridge_dir / 'tasks'
+        self.staging_root = self.cx_home / '_bridge' / 'staging'
+        self.sanitizer = Sanitizer(self.cx_home, self.work, self.bridge_dir)
+
+        self._running = True
+        self._mirror_cache: Dict[str, Tuple[Any, ...]] = {}
+        self._index_cache: Dict[str, Dict[str, Any]] = {}
+        self._text_sigs: Dict[str, Dict[str, Any]] = {}
+        self._last_active_names: Optional[Set[str]] = None
+        self._last_sync = 0.0
+        self._last_heartbeat = 0.0
+        self._last_gc = 0.0
+
+    def ensure_dirs(self) -> None:
+        if not self.bridge_dir.parent.exists():
+            raise RuntimeError('共享文件夹上级目录不存在：' + str(self.bridge_dir.parent))
+        for d in (self.bridge_dir, self.inbox_dir, self.replies_dir, self.tasks_dir, self.staging_root):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def _allowed_models(self) -> Dict[str, Set[str]]:
+        cfg = read_json_safe(self.base_bin / 'engines.json', {}) or {}
+        names = set((cfg.get('model_names') or {}).keys())
+        gemini_models = {m for m in names if m.startswith('gemini-')}
+        codex_models = {m for m in names if m.startswith('gpt-')}
+        # 兜底默认模型
+        gemini_models.add(cfg.get('gemini', {}).get('model') or 'gemini-2.5-pro')
+        codex_models.add(cfg.get('codex', {}).get('model') or 'gpt-5-codex')
+        return {'gemini': gemini_models, 'codex': codex_models}
+
+    def _live_tmux_sessions(self) -> Set[str]:
+        try:
+            p = subprocess.run(
+                ['tmux', 'list-sessions', '-F', '#{session_name}'],
+                capture_output=True, text=True, timeout=3,
+            )
+            if p.returncode == 0:
+                return set(p.stdout.splitlines())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return set()
+
+    def _subprocess_env(self) -> Dict[str, str]:
+        env = os.environ.copy()
+        path_parts = [str(self.base_bin), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+        old_path = env.get('PATH', '')
+        for part in old_path.split(':'):
+            if part and part not in path_parts:
+                path_parts.append(part)
+        env['PATH'] = ':'.join(path_parts)
+        env['TUTTI_HOME'] = str(self.cx_home)
+        env['CX_HOME'] = str(self.cx_home)
+        env['TUTTI_WORK'] = str(self.work)
+        env['TUTTI_BUS'] = str(self.cx_home.parent)
+        env.setdefault('LANG', 'en_US.UTF-8')
+        env.setdefault('LC_ALL', 'en_US.UTF-8')
+        return env
+
+    def write_heartbeat(self) -> None:
+        cfg = read_json_safe(self.base_bin / 'engines.json', {}) or {}
+        engines_info = {}
+        for eng in ALLOWED_ENGINES:
+            e = cfg.get(eng) or {}
+            engines_info[eng] = {
+                'ready': bool(e.get('ready')),
+                'default_model': e.get('model') or '',
+                'mode': 'docs' if eng == 'gemini' else 'worktree-only',
+            }
+        payload = {
+            'protocol': PROTOCOL_VERSION,
+            'status': 'online',
+            'updated_at': now_iso(),
+            'epoch': int(time.time()),
+            'allowed_engines': list(ALLOWED_ENGINES),
+            'engines': engines_info,
+            'policy': {
+                'allow_full': False,
+                'allow_merge': False,
+                'allow_claude_engine': False,
+                'codex_force_worktree': True,
+            },
+        }
+        atomic_write_json(self.bridge_dir / 'host-heartbeat.json', payload, fsync=False)
+
+    def _reply(self, req_id: str, ok: bool, exit_code: int, stdout: str = '', stderr: str = '',
+               task_name: str = '', extra: Optional[Dict[str, Any]] = None) -> None:
+        body: Dict[str, Any] = {
+            'protocol': PROTOCOL_VERSION,
+            'request_id': req_id,
+            'ok': ok,
+            'exit_code': exit_code,
+            'task_name': task_name,
+            'stdout': self.sanitizer.text(stdout)[:MAX_LOG_BYTES],
+            'stderr': self.sanitizer.text(stderr)[:MAX_LOG_BYTES],
+            'at': now_iso(),
+        }
+        if extra:
+            body.update(extra)
+        atomic_write_json(self.replies_dir / (req_id + '.json'), body)
+
+    def _normalize_owner(self, raw_owner: Any) -> str:
+        s = str(raw_owner or '').strip()
+        s = re.sub(r'[\r\n\t]+', ' ', s)[:40]
+        if not s or s == '虚拟机':
+            return '虚拟机'
+        if s.startswith('虚拟机'):
+            return s
+        return '虚拟机·' + s
+
+    def _validate_and_stage_play(self, req_dir: Path, payload: Dict[str, Any], req_id: str) -> Tuple[List[str], str, Path, bool]:
+        if not isinstance(payload, dict):
+            raise ValueError('payload 必须是 JSON 对象')
+
+        name = payload.get('name')
+        if not isinstance(name, str) or not VALID_NAME_RE.fullmatch(name):
+            raise ValueError('任务名不合法：只许小写字母、数字、连字符，且首字不能是连字符')
+
+        engine = payload.get('engine', 'gemini')
+        if engine not in ALLOWED_ENGINES:
+            raise ValueError(f'跨机桥接不允许引擎 {engine}；仅开放：{", ".join(ALLOWED_ENGINES)}')
+
+        # 绝对禁止高危选项
+        if payload.get('full'):
+            raise ValueError('风控边界：虚拟机端禁止派发 --full 运维道任务')
+        if payload.get('force'):
+            raise ValueError('风控边界：虚拟机端禁止使用 --force 跳过并发锁')
+        if payload.get('parent') or payload.get('round') is not None or payload.get('slot') is not None:
+            raise ValueError('不允许外部直接构造 Ultra 子任务参数')
+
+        dry_run = bool(payload.get('dry_run', False))
+        no_lint = bool(payload.get('no_lint', False))
+        ultra = bool(payload.get('ultra', False))
+
+        if engine == 'gemini' and (ultra or payload.get('worktree')):
+            raise ValueError('Gemini 引擎仅走文稿道，不能搭配 --worktree 或 --ultra')
+
+        models = self._allowed_models()
+        model = payload.get('model')
+        if model is not None:
+            if not isinstance(model, str) or model not in models[engine]:
+                raise ValueError(f'模型不在白名单内：{model}（允许：{", ".join(sorted(models[engine]))}）')
+
+        effort = payload.get('effort')
+        if effort is not None and effort not in ALLOWED_EFFORTS:
+            raise ValueError('非法的推理档位：' + str(effort))
+
+        kind = payload.get('kind')
+        if kind is not None and kind not in ALLOWED_KINDS:
+            raise ValueError('非法的任务种类：' + str(kind))
+
+        title = str(payload.get('title') or '').strip()
+        if len(title) > 40 or '\n' in title or '\r' in title:
+            raise ValueError('标题不能换行且不超过 40 字')
+
+        why = str(payload.get('why') or '').strip()
+        if len(why) > 200 or '\n' in why or '\r' in why:
+            raise ValueError('--why 理由不能换行且不超过 200 字')
+
+        owner = self._normalize_owner(payload.get('from'))
+
+        # 读取并校验 task.md（先检查非软链、大小、内容安全）
+        req_task = req_dir / 'task.md'
+        if is_symlink_path(req_task) or not req_task.is_file():
+            raise ValueError('工单缺少合法的 task.md')
+        task_size = req_task.stat().st_size
+        if task_size == 0 or task_size > MAX_TASK_BYTES:
+            raise ValueError(f'task.md 大小不合法（{task_size} 字节，上限 {MAX_TASK_BYTES} 字节）')
+        check_content_safe(req_task)
+
+        # 拷贝到宿主机私有 staging 目录（杜绝 TOCTOU）
+        stage_dir = self.staging_root / req_id
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, mode=0o700)
+        local_task = stage_dir / 'task.md'
+        shutil.copyfile(req_task, local_task)
+
+        staged_local_paths: List[Path] = []
+        raw_staged_names = payload.get('staged') or []
+        if not isinstance(raw_staged_names, list):
+            raise ValueError('staged 必须是文件名数组')
+        if raw_staged_names and engine != 'gemini':
+            raise ValueError('--stage 只给 Gemini 文稿道使用')
+        if len(raw_staged_names) > MAX_STAGED_FILES:
+            raise ValueError(f'--stage 文件数量超限（最多 {MAX_STAGED_FILES} 个）')
+
+        req_staged_dir = req_dir / 'staged'
+        total_bytes = 0
+        seen_names: Set[str] = set()
+        if raw_staged_names:
+            if is_symlink_path(req_staged_dir) or not req_staged_dir.is_dir():
+                raise ValueError('工单缺少 staged/ 目录')
+            local_staged_dir = stage_dir / 'staged'
+            local_staged_dir.mkdir(mode=0o700)
+            for fname in raw_staged_names:
+                safe_name = validate_safe_filename(fname)
+                if safe_name in seen_names:
+                    raise ValueError('staged 文件重名：' + safe_name)
+                seen_names.add(safe_name)
+                src = req_staged_dir / safe_name
+                if is_symlink_path(src) or not src.is_file():
+                    raise ValueError('staged 稿件不存在或为符号链接：' + safe_name)
+                sz = src.stat().st_size
+                if sz > MAX_SINGLE_FILE_BYTES:
+                    raise ValueError(f'稿件 {safe_name} 超过单文件上限（10 MiB）')
+                total_bytes += sz
+                if total_bytes > MAX_TOTAL_STAGED_BYTES:
+                    raise ValueError('全部 staged 稿件总大小超过上限（32 MiB）')
+                check_content_safe(src)
+                dst = local_staged_dir / safe_name
+                shutil.copyfile(src, dst)
+                staged_local_paths.append(dst)
+
+        # 构造宿主机 cx-run 参数（全部列表传参，绝不走 shell 拼接）
+        cmd = [str(self.base_bin / 'cx-run'), name, str(local_task), '--engine', engine, '--from', owner]
+        if title:
+            cmd += ['--title', title]
+        if model:
+            cmd += ['--model', model]
+        if effort:
+            cmd += ['--effort', effort]
+        if kind:
+            cmd += ['--kind', kind]
+        if why:
+            cmd += ['--why', why]
+        if no_lint:
+            cmd.append('--no-lint')
+        if dry_run:
+            cmd.append('--dry-run')
+
+        if engine == 'gemini':
+            for p in staged_local_paths:
+                cmd += ['--stage', str(p)]
+        elif engine == 'codex':
+            # Codex 强制独立工作树，绝不写宿主机主树
+            if ultra:
+                cmd.append('--ultra')
+                for k, mx in ULTRA_LIMITS_MAX.items():
+                    val = payload.get(k)
+                    if val is not None:
+                        if type(val) is not int or not (1 <= val <= mx):
+                            raise ValueError(f'Ultra 参数 {k} 必须在 1..{mx} 之间')
+                        cmd += ['--' + k.replace('_', '-'), str(val)]
+            else:
+                cmd.append('--worktree')
+
+        return cmd, name, stage_dir, dry_run
+
+    def _handle_play(self, req_id: str, req_dir: Path, payload: Dict[str, Any]) -> None:
+        stage_dir: Optional[Path] = None
+        try:
+            cmd, name, stage_dir, dry_run = self._validate_and_stage_play(req_dir, payload, req_id)
+            p = subprocess.run(cmd, env=self._subprocess_env(), capture_output=True, text=True, timeout=60)
+            ok = (p.returncode == 0)
+            if ok and not dry_run:
+                task_dir = self.cx_home / name
+                if task_dir.is_dir():
+                    atomic_write_json(task_dir / '.vm-origin.json', {
+                        'origin': 'vm',
+                        'request_id': req_id,
+                        'engine': payload.get('engine', 'gemini'),
+                        'created_at': now_iso(),
+                    }, fsync=False)
+                # 不在单笔工单里全量强制同步，交由 process_inbox 批次结束后的 sync_tasks 统一汇总，避免 100 并发 O(N^2) 抖动。
+            self._reply(req_id, ok=ok, exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr, task_name=name)
+        except Exception as e:
+            self._reply(req_id, ok=False, exit_code=1, stderr=str(e), task_name=str(payload.get('name') or ''))
+        finally:
+            if stage_dir and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    def _handle_stop(self, req_id: str, payload: Dict[str, Any]) -> None:
+        name = payload.get('name') if isinstance(payload, dict) else None
+        if not isinstance(name, str) or not VALID_NAME_RE.fullmatch(name):
+            self._reply(req_id, ok=False, exit_code=1, stderr='任务名不合法')
+            return
+        task_dir = self.cx_home / name
+        if not task_dir.is_dir():
+            self._reply(req_id, ok=False, exit_code=1, stderr='任务不存在：' + name, task_name=name)
+            return
+        origin_file = task_dir / '.vm-origin.json'
+        if not origin_file.is_file():
+            self._reply(req_id, ok=False, exit_code=1, stderr='风控边界：只能停止由虚拟机派出的任务，不能停止宿主机本地任务', task_name=name)
+            return
+        meta = read_json_safe(task_dir / 'meta.json', {}) or {}
+        if meta.get('mode') == 'ultra':
+            p = subprocess.run(
+                [str(self.base_bin / 'tutti-ultra'), name, '--stop'],
+                env=self._subprocess_env(), capture_output=True, text=True, timeout=20,
+            )
+            self.sync_tasks(force=True)
+            self._reply(req_id, ok=(p.returncode == 0), exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr, task_name=name)
+            return
+
+        # 普通任务：已结束保留原退出码；排队中则直接取消排队；运行中标记 200 并精确关闭 tmux 会话
+        if (task_dir / 'exit').is_file():
+            self._reply(req_id, ok=True, exit_code=0, stdout=f'任务已经结束：{name}\n', task_name=name)
+            return
+        if (task_dir / 'queued').is_file():
+            try:
+                (task_dir / 'queued').unlink()
+            except OSError:
+                pass
+            atomic_write_text(task_dir / 'exit', '200\n')
+            try:
+                with (task_dir / 'progress.log').open('a', encoding='utf-8') as f:
+                    f.write(dt.datetime.now().strftime('%m-%d %H:%M:%S') + '  已由虚拟机取消排队（退出码 200）\n')
+            except OSError:
+                pass
+            self._reply(req_id, ok=True, exit_code=0, stdout=f'已取消排队任务：{name}\n', task_name=name)
+            return
+        atomic_write_text(task_dir / 'exit', '200\n')
+        p = subprocess.run(
+            ['tmux', 'kill-session', '-t', '=cx-' + name],
+            env=self._subprocess_env(), capture_output=True, text=True, timeout=10,
+        )
+        absent = any(
+            x in (p.stderr or '').lower()
+            for x in ("can't find session", 'no server running', 'no sessions', 'no such file or directory', 'connection refused')
+        )
+        if p.returncode != 0 and not absent:
+            self._reply(req_id, ok=False, exit_code=p.returncode, stderr='停止会话失败：' + p.stderr.strip(), task_name=name)
+            return
+        try:
+            with (task_dir / 'progress.log').open('a', encoding='utf-8') as f:
+                f.write(dt.datetime.now().strftime('%m-%d %H:%M:%S') + '  已由虚拟机请求停止（退出码 200）\n')
+        except OSError:
+            pass
+        self.sync_tasks(force=True)
+        self._reply(req_id, ok=True, exit_code=0, stdout=f'已停止任务：{name}\n', task_name=name)
+
+    def process_inbox(self) -> int:
+        processed = 0
+        if not self.inbox_dir.exists():
+            return 0
+        entries = sorted(self.inbox_dir.iterdir(), key=lambda p: p.name)
+        for req_dir in entries:
+            name = req_dir.name
+            if name.startswith('.tmp-'):
+                # 清理遗弃的半成品临时目录
+                try:
+                    if time.time() - req_dir.stat().st_mtime > STALE_TMP_SECONDS:
+                        shutil.rmtree(req_dir, ignore_errors=True)
+                except OSError:
+                    pass
+                continue
+            if is_symlink_path(req_dir) or not req_dir.is_dir():
+                continue
+            if not VALID_REQ_ID_RE.fullmatch(name):
+                shutil.rmtree(req_dir, ignore_errors=True)
+                continue
+
+            req_file = req_dir / 'request.json'
+            try:
+                if is_symlink_path(req_file) or not req_file.is_file():
+                    self._reply(name, ok=False, exit_code=1, stderr='工单缺少 request.json')
+                else:
+                    req = json.loads(req_file.read_text(encoding='utf-8'))
+                    action = req.get('action')
+                    payload = req.get('payload') or {}
+                    if action not in ALLOWED_ACTIONS:
+                        self._reply(name, ok=False, exit_code=1, stderr='不允许的动作：' + str(action))
+                    elif action == 'ping':
+                        self._reply(name, ok=True, exit_code=0, stdout='pong\n')
+                    elif action == 'play':
+                        self._handle_play(name, req_dir, payload)
+                    elif action == 'stop':
+                        self._handle_stop(name, payload)
+                processed += 1
+            except Exception as e:
+                self._reply(name, ok=False, exit_code=1, stderr='工单处理异常：' + str(e))
+                processed += 1
+            finally:
+                shutil.rmtree(req_dir, ignore_errors=True)
+        return processed
+
+    def _task_state(self, task_dir: Path, live: Set[str]) -> Tuple[str, Optional[int]]:
+        exit_file = task_dir / 'exit'
+        if exit_file.is_file():
+            raw = exit_file.read_text(errors='replace').strip()
+            try:
+                code = int(raw)
+            except ValueError:
+                code = 1
+            if code == 0:
+                return 'done', code
+            if code == 200:
+                return 'stopped', code
+            return 'failed', code
+        if ('cx-' + task_dir.name) in live:
+            return 'running', None
+        if (task_dir / 'queued').is_file():
+            return 'queued', None
+        return 'interrupted', None
+
+    def _collect_task_outputs(self, task_dir: Path, mirror_dir: Path) -> List[str]:
+        """把任务目录里的产出稿件/图片同步到共享目录 tasks/<name>/out/（排除系统内部与敏感文件）。"""
+        out_dir = mirror_dir / 'out'
+        valid_files: Dict[str, Path] = {}
+        total_bytes = 0
+        for p in sorted(task_dir.iterdir(), key=lambda x: x.name):
+            if p.name in INTERNAL_TASK_FILES or p.name in INTERNAL_TASK_DIRS or p.name.startswith('.'):
+                continue
+            if is_symlink_path(p) or not p.is_file():
+                continue
+            try:
+                safe_name = validate_safe_filename(p.name)
+                sz = p.stat().st_size
+                if sz > MAX_SINGLE_FILE_BYTES or total_bytes + sz > MAX_TOTAL_STAGED_BYTES:
+                    continue
+                check_content_safe(p)
+                valid_files[safe_name] = p
+                total_bytes += sz
+            except (ValueError, OSError):
+                continue
+
+        if valid_files:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # 清理已不存在的旧文件
+            for existing in list(out_dir.iterdir()):
+                if existing.name not in valid_files:
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        pass
+            for fname, src in valid_files.items():
+                dst = out_dir / fname
+                try:
+                    src_st = src.stat()
+                    if dst.exists():
+                        dst_st = dst.stat()
+                        if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
+                            continue
+                    if src.suffix.lower() in TEXT_EXTENSIONS:
+                        content = self.sanitizer.artifact_text(src.read_text(encoding='utf-8', errors='replace'))
+                        atomic_write_text(dst, content, fsync=False)
+                    else:
+                        atomic_write_bytes(dst, src.read_bytes(), fsync=False)
+                    os.utime(dst, (src_st.st_atime, src_st.st_mtime))
+                except OSError:
+                    continue
+        elif out_dir.exists():
+            shutil.rmtree(out_dir, ignore_errors=True)
+        return sorted(valid_files.keys())
+
+    def _export_codex_patch(self, task_dir: Path, meta: Dict[str, Any], mirror_dir: Path) -> Tuple[bool, List[str]]:
+        """为已结束的 Codex worktree 任务导出脱敏后的 git diff 与提交清单。"""
+        branch = meta.get('branch')
+        base = meta.get('base')
+        if not (branch and base):
+            return False, []
+        patch_path = mirror_dir / 'patch.diff'
+        commits_summary: List[str] = []
+        try:
+            r_log = subprocess.run(
+                ['git', '-C', str(self.work), 'log', '--oneline', f'{base}..{branch}'],
+                capture_output=True, text=True, timeout=15,
+            )
+            if r_log.returncode == 0 and r_log.stdout.strip():
+                commits_summary = [self.sanitizer.text(line) for line in r_log.stdout.strip().splitlines()[:30]]
+            r_diff = subprocess.run(
+                ['git', '-C', str(self.work), 'diff', f'{base}..{branch}'],
+                capture_output=True, text=True, timeout=30,
+            )
+            if r_diff.returncode == 0 and r_diff.stdout:
+                sanitized = self.sanitizer.artifact_text(r_diff.stdout)
+                if len(sanitized.encode('utf-8')) <= MAX_PATCH_BYTES:
+                    atomic_write_text(patch_path, sanitized)
+                    return True, commits_summary
+                else:
+                    atomic_write_text(patch_path, sanitized[:MAX_PATCH_BYTES] + '\n...（补丁超过 2 MiB 已截断，请在宿主机查看完整分支）\n')
+                    return True, commits_summary
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return patch_path.is_file(), commits_summary
+
+    def _fingerprint(self, task_dir: Path, state: str, exit_code: Optional[int]) -> Tuple[Any, ...]:
+        tracked = ('progress.log', 'result.md', 'brief.md', 'exit', 'meta.json', '.vm-origin.json', 'queued')
+        tracked_sigs: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        out_sigs: List[Tuple[str, int, int]] = []
+        with os.scandir(task_dir) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if name in tracked:
+                    if stat.S_ISREG(st.st_mode):
+                        tracked_sigs[name] = (st.st_size, int(st.st_mtime_ns))
+                    continue
+                if name in INTERNAL_TASK_FILES or name in INTERNAL_TASK_DIRS or name.startswith('.'):
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                out_sigs.append((name, st.st_size, int(st.st_mtime_ns)))
+        parts: List[Any] = [state, exit_code]
+        for fname in tracked:
+            sz, mtime_ns = tracked_sigs.get(fname, (None, None))
+            parts.append((fname, sz, mtime_ns))
+        out_sigs.sort()
+        parts.append(tuple(out_sigs))
+        return tuple(parts)
+
+    def sync_tasks(self, force: bool = False) -> None:
+        if not self.cx_home.exists():
+            return
+        live = self._live_tmux_sessions()
+        active_names: Set[str] = set()
+        index_rows: List[Dict[str, Any]] = []
+        any_changed = False
+
+        raw_dirs: List[Tuple[float, Path]] = []
+        try:
+            with os.scandir(self.cx_home) as it:
+                for entry in it:
+                    if entry.name.startswith('_'):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISDIR(st.st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    d = Path(entry.path)
+                    if (d / 'meta.json').is_file():
+                        raw_dirs.append((st.st_mtime, d))
+        except OSError:
+            return
+        raw_dirs.sort(key=lambda item: item[0], reverse=True)
+        task_dirs = [d for _, d in raw_dirs]
+
+        for d in task_dirs:
+            name = d.name
+            try:
+                state, exit_code = self._task_state(d, live)
+                fp = self._fingerprint(d, state, exit_code)
+            except FileNotFoundError:
+                continue
+            active_names.add(name)
+            mirror_dir = self.tasks_dir / name
+            cached_row = self._index_cache.get(name)
+            need_update = (
+                force
+                or self._mirror_cache.get(name) != fp
+                or cached_row is None
+                or not (mirror_dir / 'status.json').is_file()
+            )
+            if not need_update and cached_row is not None:
+                index_rows.append(cached_row)
+                continue
+
+            try:
+                meta = read_meta_slim(d / 'meta.json')
+                origin_info = read_json_safe(d / '.vm-origin.json', None)
+                origin = 'vm' if isinstance(origin_info, dict) else 'host'
+                prog_text = read_tail_text(d / 'progress.log', MAX_LOG_BYTES) if (d / 'progress.log').is_file() else ''
+                prog_lines = prog_text.splitlines() if prog_text else []
+                last_progress = self.sanitizer.text(prog_lines[-1]) if prog_lines else ''
+
+                mirror_dir.mkdir(parents=True, exist_ok=True)
+                # 只重写实际有变化的文本镜像文件，并关闭镜像只读副本的逐文件 fsync，100 并发下避免 VirtioFS I/O 风暴
+                prev_sigs = self._text_sigs.setdefault(name, {})
+                fp_map = {item[0]: (item[1], item[2]) for item in fp[2:-1] if isinstance(item, tuple) and len(item) == 3}
+                for text_file in ('progress.log', 'brief.md', 'result.md'):
+                    src = d / text_file
+                    dst = mirror_dir / text_file
+                    cur_sig = fp_map.get(text_file)
+                    if src.is_file() and (force or prev_sigs.get(text_file) != cur_sig or not dst.is_file()):
+                        raw = prog_text if text_file == 'progress.log' else read_tail_text(src, MAX_LOG_BYTES)
+                        atomic_write_text(dst, self.sanitizer.text(raw), fsync=False)
+                        prev_sigs[text_file] = cur_sig
+
+                output_files = prev_sigs.get('_output_files', [])
+                out_fp = fp[-1]
+                if meta.get('lane') == 'docs' or meta.get('engine') == 'gemini':
+                    if force or prev_sigs.get('_out_fp') != out_fp:
+                        output_files = self._collect_task_outputs(d, mirror_dir)
+                        prev_sigs['_out_fp'] = out_fp
+                        prev_sigs['_output_files'] = output_files
+                else:
+                    output_files = []
+
+                has_patch = False
+                commits: List[str] = []
+                if meta.get('worktree') and state in ('done', 'failed', 'stopped'):
+                    has_patch, commits = self._export_codex_patch(d, meta, mirror_dir)
+
+                # 构造精简且彻底脱敏的 status.json（绝不带 baseline.dirty 或宿主机路径）
+                status_obj = {
+                    'protocol': PROTOCOL_VERSION,
+                    'name': name,
+                    'title': self.sanitizer.text(str(meta.get('title') or '')),
+                    'task_title': self.sanitizer.text(str(meta.get('task_title') or ''))[:120],
+                    'engine': str(meta.get('engine') or ''),
+                    'model': str(meta.get('model') or ''),
+                    'effort': str(meta.get('effort') or ''),
+                    'lane': str(meta.get('lane') or ''),
+                    'mode': str(meta.get('mode') or 'standard'),
+                    'worktree': bool(meta.get('worktree')),
+                    'branch': str(meta.get('branch') or '') if meta.get('worktree') else '',
+                    'owner': self.sanitizer.text(str(meta.get('owner') or '未署名')),
+                    'origin': origin,
+                    'started': str(meta.get('started') or ''),
+                    'state': state,
+                    'exit_code': exit_code,
+                    'staged': list(meta.get('staged') or []),
+                    'output_files': output_files,
+                    'has_result': (d / 'result.md').is_file(),
+                    'has_patch': has_patch,
+                    'commits': commits,
+                    'last_progress': last_progress,
+                    'updated_at': now_iso(),
+                }
+                atomic_write_json(mirror_dir / 'status.json', status_obj, fsync=False)
+                row = {
+                    'name': name,
+                    'title': status_obj['title'] or status_obj['task_title'] or name,
+                    'engine': status_obj['engine'],
+                    'model': status_obj['model'],
+                    'lane': status_obj['lane'],
+                    'owner': status_obj['owner'],
+                    'origin': origin,
+                    'state': state,
+                    'exit_code': exit_code,
+                    'started': status_obj['started'],
+                    'last_progress': last_progress,
+                }
+                self._mirror_cache[name] = fp
+                self._index_cache[name] = row
+                index_rows.append(row)
+                any_changed = True
+            except FileNotFoundError:
+                active_names.discard(name)
+                continue
+
+        # 清理宿主机已归档或删除的任务镜像
+        if self.tasks_dir.exists():
+            for existing in list(self.tasks_dir.iterdir()):
+                if existing.name not in active_names:
+                    shutil.rmtree(existing, ignore_errors=True)
+                    self._mirror_cache.pop(existing.name, None)
+                    self._index_cache.pop(existing.name, None)
+                    self._text_sigs.pop(existing.name, None)
+                    any_changed = True
+
+        index_path = self.bridge_dir / 'index.json'
+        if force or any_changed or self._last_active_names != active_names or not index_path.is_file():
+            atomic_write_json(index_path, {
+                'protocol': PROTOCOL_VERSION,
+                'updated_at': now_iso(),
+                'tasks': index_rows,
+            }, fsync=False)
+            self._last_active_names = active_names
+
+    def gc_replies(self) -> None:
+        if not self.replies_dir.exists():
+            return
+        cutoff = time.time() - REPLY_TTL_SECONDS
+        for f in list(self.replies_dir.iterdir()):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+            except OSError:
+                pass
+
+    def step(self, force_sync: bool = False) -> int:
+        self.ensure_dirs()
+        now_t = time.monotonic()
+        processed = self.process_inbox()
+        if force_sync or processed > 0 or (now_t - self._last_sync) >= 1.5:
+            self.sync_tasks(force=force_sync)
+            self._last_sync = now_t
+        if force_sync or (now_t - self._last_heartbeat) >= 2.0:
+            self.write_heartbeat()
+            self._last_heartbeat = now_t
+        if (now_t - self._last_gc) >= 300.0:
+            self.gc_replies()
+            self._last_gc = now_t
+        return processed
+
+    def serve(self) -> int:
+        self.ensure_dirs()
+        lock_path = self.cx_home / '_bridge' / 'bridge.lock'
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open('a+') as lock_file:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('tutti-bridge：已有宿主机桥接实例在运行', file=sys.stderr)
+                return 1
+
+            def _stop(_sig: int, _frame: Any) -> None:
+                self._running = False
+
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, _stop)
+
+            print(f'[{now_iso()}] tutti-bridge 已启动（零网络文件信箱模式）', flush=True)
+            self.step(force_sync=True)
+            while self._running:
+                try:
+                    self.step()
+                except Exception as e:
+                    print(f'[{now_iso()}] 轮询异常：{e}', file=sys.stderr, flush=True)
+                time.sleep(self.poll_interval)
+            print(f'[{now_iso()}] tutti-bridge 已正常退出', flush=True)
+            return 0
+
+
+def cmd_status(bridge_dir: Path) -> int:
+    hb = read_json_safe(bridge_dir / 'host-heartbeat.json')
+    idx = read_json_safe(bridge_dir / 'index.json')
+    if not hb:
+        print('Tutti 跨机桥接：未检测到心跳（桥接服务可能未启动）')
+        return 1
+    age = int(time.time()) - int(hb.get('epoch') or 0)
+    online = age <= 10
+    print(f'Tutti 跨机桥接：{"在线" if online else "离线（心跳超时）"}（上次心跳 {age} 秒前，{hb.get("updated_at")}）')
+    print('开放引擎：' + '、'.join(hb.get('allowed_engines') or []))
+    tasks = (idx or {}).get('tasks') or []
+    vm_tasks = [t for t in tasks if t.get('origin') == 'vm']
+    print(f'同步任务数：共 {len(tasks)} 件（其中虚拟机派出 {len(vm_tasks)} 件）')
+    return 0 if online else 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description='Tutti 宿主机↔虚拟机零网络桥接服务')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    s = sub.add_parser('serve', help='常驻监听共享信箱')
+    s.add_argument('--bridge-dir', default=str(DEFAULT_BRIDGE_DIR))
+    s.add_argument('--cx-home', default=str(DEFAULT_CX_HOME))
+    s.add_argument('--work', default=str(DEFAULT_WORK))
+    s.add_argument('--interval', type=float, default=0.5)
+    s.add_argument('--once', action='store_true', help='只跑一轮立即退出（测试用）')
+
+    st = sub.add_parser('status', help='检查桥接状态')
+    st.add_argument('--bridge-dir', default=str(DEFAULT_BRIDGE_DIR))
+
+    a = p.parse_args(argv)
+    if a.cmd == 'status':
+        return cmd_status(Path(a.bridge_dir).expanduser())
+    bridge = TuttiBridge(
+        bridge_dir=Path(a.bridge_dir),
+        cx_home=Path(a.cx_home),
+        work=Path(a.work),
+        poll_interval=a.interval,
+    )
+    if a.once:
+        bridge.step(force_sync=True)
+        return 0
+    return bridge.serve()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,7 @@
+#!/usr/bin/env zsh
+# cx-report: 后台任务汇报进度。用法：cx-report <任务名> "<百分比> <一句话>"
+B=${TUTTI_HOME:-${CX_HOME:-${TUTTI_BUS:-$HOME/.tutti}/tasks}}
+NAME=${1:-}
+[[ $NAME =~ '^[a-z0-9][a-z0-9-]*$' ]] || { print "名字不合法"; exit 1; }
+D=$B/$NAME; [[ -d $D && -n ${2:-} ]] || { print "用法: cx-report <名字> \"<百分比> <一句话>\""; exit 1; }
+print -r -- "$(date '+%m-%d %H:%M:%S')  $2" >> $D/progress.log
